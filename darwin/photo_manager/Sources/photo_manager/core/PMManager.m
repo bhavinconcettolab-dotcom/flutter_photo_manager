@@ -6,6 +6,7 @@
 #import "PMAssetPathEntity.h"
 #import "PMCacheContainer.h"
 #import "PMConvertUtils.h"
+#import "PMFilterOption.h"
 #import "PMFolderUtils.h"
 #import "PMImageUtil.h"
 #import "PMManager.h"
@@ -50,7 +51,19 @@
     NSMutableArray<PMAssetPathEntity *> *array = [NSMutableArray new];
     PHFetchOptions *assetOptions = [self getAssetOptions:type filterOption:option];
     PHFetchOptions *fetchCollectionOptions = [PHFetchOptions new];
-    
+
+    // If the filter includes an album-title predicate, apply it to the
+    // collection fetch so only albums whose localizedTitle matches are returned.
+    // PHAsset has no localizedTitle / album relationship accessible via
+    // NSPredicate, so this must be applied at the collection level, not via
+    // PHFetchOptions.predicate on the asset fetch.
+    if ([option isKindOfClass:[PMCustomFilterOption class]]) {
+        NSPredicate *albumTitlePred = [(PMCustomFilterOption *)option albumTitlePredicate];
+        if (albumTitlePred) {
+            fetchCollectionOptions.predicate = albumTitlePred;
+        }
+    }
+
     PHFetchResult<PHAssetCollection *> *smartAlbumResult = [PHAssetCollection
                                                             fetchAssetCollectionsWithType:PHAssetCollectionTypeSmartAlbum
                                                             subtype:PHAssetCollectionSubtypeAny

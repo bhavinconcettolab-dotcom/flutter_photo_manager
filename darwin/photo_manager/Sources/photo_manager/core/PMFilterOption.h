@@ -69,4 +69,9 @@ typedef struct PMDurationConstraint {
 
 @interface PMCustomFilterOption : NSObject <PMBaseFilter>
 @property (nonatomic, strong) NSDictionary *params;
+
+/// Returns an NSPredicate for PHAssetCollection filtering by localizedTitle,
+/// or nil when no albumTitle filter was specified.
+/// Apply this to PHFetchOptions when fetching collections, not assets.
+- (NSPredicate *)albumTitlePredicate;
 @end

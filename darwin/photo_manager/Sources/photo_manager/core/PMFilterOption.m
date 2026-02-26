@@ -258,35 +258,35 @@
 
 - (PHFetchOptions *)getFetchOptions:(int)type {
     PHFetchOptions *options = [PHFetchOptions new];
-    
+
     // 从 params 中获取 includeHiddenAssets 属性
     options.includeHiddenAssets = self.params[@"includeHiddenAssets"] ? [self.params[@"includeHiddenAssets"] boolValue] : NO;
 
     BOOL containsImage = [PMRequestTypeUtils containsImage:type];
     BOOL containsVideo = [PMRequestTypeUtils containsVideo:type];
     BOOL containsAudio = [PMRequestTypeUtils containsAudio:type];
-    
+
     NSMutableString *typeWhere = [NSMutableString new];
-    
+
     if (containsImage) {
         if (!typeWhere.isEmpty) {
             [typeWhere appendString:@" OR "];
         }
-        
+
         [typeWhere appendFormat:@"mediaType == %ld", PHAssetMediaTypeImage];
     }
     if (containsVideo) {
         if (!typeWhere.isEmpty) {
             [typeWhere appendString:@" OR "];
         }
-        
+
         [typeWhere appendFormat:@"mediaType == %ld", PHAssetMediaTypeVideo];
     }
     if (containsAudio) {
         if (!typeWhere.isEmpty) {
             [typeWhere appendString:@" OR "];
         }
-        
+
         [typeWhere appendFormat:@"mediaType == %ld", PHAssetMediaTypeAudio];
     }
 
@@ -303,6 +303,30 @@
     options.sortDescriptors = [self sortDescriptors];
 
     return options;
+}
+
+/// Returns an NSPredicate for PHAssetCollection that matches the album title
+/// condition specified in params[@"albumTitle"], or nil if not set.
+///
+/// Unlike PHAsset properties (sourceType, location, etc.), the album title
+/// belongs to PHAssetCollection.localizedTitle and cannot be evaluated via
+/// PHFetchOptions.predicate on PHAsset. Instead this predicate is applied
+/// when fetching collections in PMManager, filtering out albums whose
+/// localizedTitle doesn't match.
+- (NSPredicate *)albumTitlePredicate {
+    NSDictionary *albumTitle = self.params[@"albumTitle"];
+    if (!albumTitle || albumTitle == (id)[NSNull null]) {
+        return nil;
+    }
+    NSString *value = albumTitle[@"value"];
+    NSString *op = albumTitle[@"op"];
+    if (!value || !op) {
+        return nil;
+    }
+    // Build a safe predicate against PHAssetCollection.localizedTitle.
+    // The operator comes from the Dart layer (==, !=, CONTAINS, BEGINSWITH, ENDSWITH, LIKE).
+    NSString *format = [NSString stringWithFormat:@"localizedTitle %@ %%@", op];
+    return [NSPredicate predicateWithFormat:format, value];
 }
 
 - (BOOL)containsModified {

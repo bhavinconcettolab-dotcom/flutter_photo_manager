@@ -4,6 +4,8 @@
 
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
 import 'custom_columns.dart';
 import 'custom_filter.dart';
 import 'order_by_item.dart';
@@ -64,6 +66,9 @@ class AdvancedCustomFilter extends CustomFilter {
   String makeWhere() {
     final sb = StringBuffer();
     for (final item in _whereItemList) {
+      // AlbumTitleWhereCondition is handled separately via makeAlbumTitleFilter,
+      // not included in the NSPredicate where string.
+      if (item is AlbumTitleWhereCondition) continue;
       if (sb.isNotEmpty) {
         sb.write(' ${item.logicalType == LogicalType.and ? 'AND' : 'OR'} ');
       }
@@ -75,6 +80,16 @@ class AdvancedCustomFilter extends CustomFilter {
   @override
   List<OrderByItem> makeOrderBy() {
     return _orderByItemList;
+  }
+
+  @override
+  Map<String, dynamic>? makeAlbumTitleFilter() {
+    for (final item in _whereItemList) {
+      if (item is AlbumTitleWhereCondition) {
+        return item.toFilterMap();
+      }
+    }
+    return null;
   }
 }
 
@@ -455,4 +470,67 @@ class TextWhereCondition extends WhereConditionItem {
   }) : super(logicalType: type);
   @override
   final String text;
+}
+
+/// {@template PM.album_title_where_condition}
+///
+/// A where condition that filters assets by the title (localizedTitle) of the
+/// album (PHAssetCollection) they belong to.
+///
+/// **iOS/macOS only.** This condition is ignored on Android because album
+/// filtering works differently on that platform.
+///
+/// Unlike [ColumnWhereCondition], this does not produce a raw NSPredicate
+/// string for PHAsset — album title is a property of PHAssetCollection, not
+/// PHAsset. The native layer applies this filter when fetching collections, so
+/// only albums whose localizedTitle satisfies the condition are returned.
+///
+/// Supported operators (NSPredicate syntax):
+/// - `==`, `!=`
+/// - `CONTAINS`, `CONTAINS[c]` (case-insensitive)
+/// - `BEGINSWITH`, `BEGINSWITH[c]`
+/// - `ENDSWITH`, `ENDSWITH[c]`
+/// - `LIKE`, `LIKE[c]`
+///
+/// Example:
+/// ```dart
+/// // Return only assets from the "Recents" album.
+/// AdvancedCustomFilter().addWhereCondition(
+///   AlbumTitleWhereCondition(
+///     operator: '==',
+///     value: 'Recents',
+///   ),
+/// );
+///
+/// // Return assets from any album whose name contains "vacation".
+/// AdvancedCustomFilter().addWhereCondition(
+///   AlbumTitleWhereCondition(
+///     operator: 'CONTAINS[c]',
+///     value: 'vacation',
+///   ),
+/// );
+/// ```
+///
+/// {@endtemplate}
+class AlbumTitleWhereCondition extends WhereConditionItem {
+  /// {@macro PM.album_title_where_condition}
+  AlbumTitleWhereCondition({
+    required this.operator,
+    required this.value,
+  }) : super(logicalType: LogicalType.and);
+
+  /// NSPredicate comparison operator for localizedTitle.
+  /// Examples: `==`, `!=`, `CONTAINS[c]`, `BEGINSWITH`, `LIKE`.
+  final String operator;
+
+  /// The album title value to match against.
+  final String value;
+
+  /// Returns an empty string — this condition is not included in the
+  /// NSPredicate where string applied to PHAsset.
+  @override
+  String get text => '';
+
+  @visibleForTesting
+  Map<String, dynamic> toFilterMap() => {'op': operator, 'value': value};
 }

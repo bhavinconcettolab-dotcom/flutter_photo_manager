@@ -40,12 +40,25 @@ abstract class CustomFilter extends PMFilter {
 
   @override
   Map<String, dynamic> childMap() {
-    return <String, dynamic>{
+    final map = <String, dynamic>{
       'where': makeWhere(),
       'orderBy': makeOrderBy().map((e) => e.toMap()).toList(),
       'needTitle': needTitle,
     };
+    final albumTitle = makeAlbumTitleFilter();
+    if (albumTitle != null) {
+      map['albumTitle'] = albumTitle;
+    }
+    return map;
   }
+
+  /// Returns a map with `value` and `op` keys for the album-title filter,
+  /// or null when no album-title filtering is needed.
+  ///
+  /// On iOS/macOS this is evaluated against [PHAssetCollection.localizedTitle]
+  /// at the collection-fetch level (not the asset-predicate level).
+  /// On Android this is ignored because album filtering works differently.
+  Map<String, dynamic>? makeAlbumTitleFilter() => null;
 
   @override
   PMFilter updateDateToNow() {
