@@ -34,6 +34,7 @@ class PMConstants {
   static const String mForceOldApi = 'forceOldApi';
   static const String mDeleteWithIds = 'deleteWithIds';
   static const String mMoveToTrash = 'moveToTrash';
+  static const String mRestoreFromTrash = 'restoreFromTrash';
   static const String mSaveImage = 'saveImage';
   static const String mSaveImageWithPath = 'saveImageWithPath';
   static const String mSaveVideo = 'saveVideo';
@@ -42,6 +43,7 @@ class PMConstants {
   static const String mSystemVersion = 'systemVersion';
   static const String mGetLatLngAndroidQ = 'getLatLngAndroidQ';
   static const String mGetTitleAsync = 'getTitleAsync';
+  static const String mGetFileSize = 'getFileSize';
   static const String mGetMimeTypeAsync = 'getMimeTypeAsync';
   static const String mGetPathRelativePath = 'getPathRelativePath';
   static const String mGetMediaUrl = 'getMediaUrl';
@@ -62,6 +64,17 @@ class PMConstants {
   static const String mMoveAssetToPath = 'moveAssetToPath';
   static const String mMoveAssetsToPath = 'moveAssetsToPath';
   static const String mColumnNames = 'getColumnNames';
+  static const String mUpdateCreationDate = 'updateCreationDate';
+  static const String mRenameAsset = 'renameAsset';
+  static const String mCanManageMedia = 'canManageMedia';
+  static const String mRequestManageMedia = 'requestManageMedia';
+
+  /// Darwin (iOS/macOS) only methods.
+  static const String mGetCloudIdentifiers = 'getCloudIdentifiers';
+  static const String mHasAdjustments = 'hasAdjustments';
+  static const String mGetBaseAdjustmentFile = 'getBaseAdjustmentFile';
+  static const String mGetAdjustmentData = 'getAdjustmentData';
+  static const String mGetParentPath = 'getParentPath';
 
   static const String mGetAssetCount = 'getAssetCount';
   static const String mGetAssetsByRange = 'getAssetsByRange';

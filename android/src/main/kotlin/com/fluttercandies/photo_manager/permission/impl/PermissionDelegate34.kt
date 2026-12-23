@@ -45,9 +45,13 @@ class PermissionDelegate34 : PermissionDelegate() {
         val containsVideo = RequestTypeUtils.containsVideo(requestType)
         val containsAudio = RequestTypeUtils.containsAudio(requestType)
 
-        if (containsImage || containsVideo) {
+        if (containsImage) {
             permissions.add(mediaImage)
+        }
+        if (containsVideo) {
             permissions.add(mediaVideo)
+        }
+        if (containsImage || containsVideo) {
             permissions.add(mediaVisualUserSelected)
 
             if (mediaLocation) {
@@ -74,10 +78,13 @@ class PermissionDelegate34 : PermissionDelegate() {
         var granted = true
 
         if (containsImage || containsVideo) {
-            var hasPermission = havePermission(context, mediaImage)
-            hasPermission = hasPermission || havePermission(context, mediaVideo)
-            hasPermission = hasPermission || havePermission(context, mediaVisualUserSelected)
-            granted = granted && hasPermission
+            granted = granted && hasRequestedVisualPermissions(
+                containsImage = containsImage,
+                containsVideo = containsVideo,
+                hasImagePermission = havePermission(context, mediaImage),
+                hasVideoPermission = havePermission(context, mediaVideo),
+                hasLimitedPermission = havePermission(context, mediaVisualUserSelected),
+            )
         }
 
         if (containsAudio) {
@@ -106,6 +113,8 @@ class PermissionDelegate34 : PermissionDelegate() {
         if (requestCode == CODE_REQUEST_LIMITED) {
             val handler = resultHandler ?: return
             resultHandler = null
+            // Notify the listener that the user has completed the limited selection
+            permissionsUtils.permissionsListener?.onLimitedSelectionChanged()
             handler.reply(1)
             return
         }
@@ -157,9 +166,15 @@ class PermissionDelegate34 : PermissionDelegate() {
         this.resultHandler = resultHandler
 
         val permissions = mutableListOf<String>()
-        if (RequestTypeUtils.containsImage(type) || RequestTypeUtils.containsVideo(type)) {
+        val containsImage = RequestTypeUtils.containsImage(type)
+        val containsVideo = RequestTypeUtils.containsVideo(type)
+        if (containsImage) {
             permissions.add(mediaImage)
+        }
+        if (containsVideo) {
             permissions.add(mediaVideo)
+        }
+        if (containsImage || containsVideo) {
             permissions.add(mediaVisualUserSelected)
         }
 
@@ -238,4 +253,30 @@ class PermissionDelegate34 : PermissionDelegate() {
 
         return result
     }
+}
+
+internal fun hasRequestedVisualPermissions(
+    containsImage: Boolean,
+    containsVideo: Boolean,
+    hasImagePermission: Boolean,
+    hasVideoPermission: Boolean,
+    hasLimitedPermission: Boolean,
+): Boolean {
+    if (!containsImage && !containsVideo) {
+        return true
+    }
+
+    if (hasLimitedPermission) {
+        return true
+    }
+
+    if (containsImage && !hasImagePermission) {
+        return false
+    }
+
+    if (containsVideo && !hasVideoPermission) {
+        return false
+    }
+
+    return true
 }

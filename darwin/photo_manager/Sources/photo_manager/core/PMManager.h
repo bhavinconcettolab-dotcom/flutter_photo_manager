@@ -1,6 +1,5 @@
 #import "PMFileHelper.h"
 #import "PMImport.h"
-#import <CoreLocation/CoreLocation.h>
 #import <Foundation/Foundation.h>
 #import <Photos/Photos.h>
 
@@ -106,6 +105,8 @@ typedef void (^AssetBlockResult)(PMAssetEntity *, NSObject *);
                              isOrigin:(BOOL)isOrigin
                              fileType:(AVFileType)fileType;
 
+- (NSUInteger)getFileSizeWithAssetId:(NSString *)assetId;
+
 - (NSString*)getMimeTypeAsyncWithAssetId: (NSString *) assetId;
 
 - (void)getMediaUrl:(NSString *)assetId
@@ -113,6 +114,30 @@ typedef void (^AssetBlockResult)(PMAssetEntity *, NSObject *);
     progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler;
 
 - (NSArray<PMAssetPathEntity *> *)getSubPathWithId:(NSString *)id type:(int)type albumType:(int)albumType option:(NSObject<PMBaseFilter> *)option;
+
+/// Resolve stable cloud identifiers for the given local identifiers.
+/// Values are the `PHCloudIdentifier.stringValue`, or `NSNull` when absent.
+/// Returns an empty dictionary below iOS 15 / macOS 12.
+- (NSDictionary<NSString *, id> *)getCloudIdentifiersWithIds:(NSArray<NSString *> *)ids;
+
+/// Whether the asset with [assetId] contains adjustment (edit) data.
+- (BOOL)hasAdjustmentsWithId:(NSString *)assetId;
+
+/// Export the base (unedited) file of the asset with [assetId].
+- (void)getBaseAdjustmentFileWithId:(NSString *)assetId
+                           isOrigin:(BOOL)isOrigin
+                           fileType:(AVFileType)fileType
+                      resultHandler:(PMResultHandler *)handler
+                    progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler;
+
+/// Export the raw AAE adjustment-data bytes of the asset with [assetId].
+/// Replies with `nil` when the asset has no adjustment data.
+- (void)getAdjustmentDataWithId:(NSString *)assetId
+                  resultHandler:(PMResultHandler *)handler
+                progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler;
+
+/// The parent folders containing the album/folder with [id].
+- (NSArray<PMAssetPathEntity *> *)getParentPathWithId:(NSString *)id type:(int)type albumType:(int)albumType option:(NSObject<PMBaseFilter> *)option;
 
 - (void)copyAssetWithId:(NSString *)id toGallery:(NSString *)gallery block:(AssetBlockResult)block;
 
@@ -125,6 +150,8 @@ typedef void (^AssetBlockResult)(PMAssetEntity *, NSObject *);
 - (void)removeCollectionWithId:(NSString *)id type:(int)type block:(void (^)(NSObject *))block;
 
 - (void)favoriteWithId:(NSString *)id favorite:(BOOL)favorite block:(void (^)(BOOL result, NSObject *))block;
+
+- (void)updateCreationDateWithId:(NSString *)id timestamp:(NSNumber *)timestamp block:(void (^)(BOOL result, NSObject *))block;
 
 - (void)clearFileCache;
 

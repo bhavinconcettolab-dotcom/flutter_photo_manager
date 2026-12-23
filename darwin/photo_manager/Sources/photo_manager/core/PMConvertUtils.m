@@ -3,8 +3,13 @@
 #import "PHAsset+PM_COMMON.h"
 #import "PMAssetPathEntity.h"
 #import "PMFilterOption.h"
+#import <math.h>
 
 @implementation PMConvertUtils {
+}
+
++ (long)roundDurationSeconds:(NSTimeInterval)duration {
+    return lround(duration);
 }
 
 + (NSDictionary *)convertPathToMap:(NSArray<PMAssetPathEntity *> *)array {
@@ -70,7 +75,7 @@
 + (NSDictionary *)convertPHAssetToMap:(PHAsset *)asset needTitle:(BOOL)needTitle {
     long createDt = (long) asset.creationDate.timeIntervalSince1970;
     long modifiedDt = (long) asset.modificationDate.timeIntervalSince1970;
-    long duration = (long) asset.duration;
+    long duration = [self roundDurationSeconds:asset.duration];
     
     int typeInt = 0;
     if (asset.isVideo) {
@@ -90,8 +95,8 @@
         @"duration": @(duration),
         @"type": @(typeInt),
         @"modifiedDt": @(modifiedDt),
-        @"lng": @(asset.location.coordinate.longitude),
-        @"lat": @(asset.location.coordinate.latitude),
+        @"lng": asset.location != nil ? @(asset.location.coordinate.longitude) : [NSNull null],
+        @"lat": asset.location != nil ? @(asset.location.coordinate.latitude) : [NSNull null],
         @"title": needTitle ? [asset title] : @"",
         @"subtype": @(asset.mediaSubtypes),
     };
@@ -108,8 +113,8 @@
         @"favorite": @(asset.favorite),
         @"type": @(asset.type),
         @"modifiedDt": @(asset.modifiedDt),
-        @"lng": @(asset.lng),
-        @"lat": @(asset.lat),
+        @"lng": asset.lng ?: [NSNull null],
+        @"lat": asset.lat ?: [NSNull null],
         @"title": needTitle ? asset.title : @"",
         @"subtype": @(asset.subtype),
     };

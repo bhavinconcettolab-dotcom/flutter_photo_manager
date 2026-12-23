@@ -146,6 +146,11 @@ import 'package:photo_manager/photo_manager.dart';
 最低的平台版本:
 **Android API 16, iOS 9.0, macOS 10.15**.
 
+> [!NOTE]
+> iOS 9.0 的最低版本适用于 CocoaPods 构建。使用 Swift Package Manager 构建时，
+> iOS 最低版本为 **13.0**，以匹配较新 Flutter SDK 生成的 `FlutterFramework`
+> SwiftPM 包所要求的 iOS 13.0。macOS 最低版本（10.15）两者相同。
+
 - Android：[Android 配置准备](#android-配置准备).
 - iOS：[iOS 配置准备](#ios-配置准备).
 - macOS：与 iOS 几乎一致。
@@ -270,6 +275,22 @@ iOS14 引入了部分资源限制的权限 (`PermissionState.limited`)。
 它们在行为上略有不同（基于模拟器）：
 在 Android 中一旦授予某个资源的访问权限，就无法撤销，
 即使再次使用 `presentLimited` 时不选中也不会撤销对它的访问权限。
+
+##### 受限授权与请求类型不匹配时的处理
+
+无论 iOS 还是 Android，系统都不会告知当前有限访问的选择集里包含哪些媒体类型。
+如果应用请求了 `RequestType.image`，但用户在授予有限访问时只勾选了视频，
+权限仍然会返回 `PermissionState.limited`，查询图片时也会合理地返回 0 条结果，
+和"库里确实没有图片"无法区分。
+
+推荐的处理方式是在这种情况下引导用户重新选择：
+
+```dart
+if (state == PermissionState.limited) {
+  // Android 14+ 上 `type` 会限制 picker 只显示对应类型；iOS 不支持按类型过滤，此参数会被忽略。
+  await PhotoManager.presentLimited(type: RequestType.image);
+}
+```
 
 ### 获取相簿或图集 (`AssetPathEntity`)
 
@@ -883,6 +904,36 @@ rootProject.allprojects {
 </manifest>
 ```
 
+#### Android 12 (API 31) `MANAGE_MEDIA` （可选）
+
+Android 12 引入了 [`MANAGE_MEDIA`][manage_media_docs] 这个特殊权限。授予该权限后，
+`PhotoManager.editor.deleteWithIds`、`moveToTrash`、收藏等操作不再触发系统的
+逐次确认弹窗，适合有批量操作诉求的相册 / 媒体管理类应用。
+
+如果需要启用，请在 `AndroidManifest.xml` 中声明：
+
+```xml
+<manifest>
+    <uses-permission android:name="android.permission.MANAGE_MEDIA" />
+</manifest>
+```
+
+用户还需要在 `设置 > 应用 > 特殊应用权限 > 媒体管理` 里手动为你的应用打开开关，
+系统不会弹出运行时弹窗。可以使用下列 API 检查状态并跳转到设置页：
+
+```dart
+if (!await PhotoManager.canManageMedia()) {
+  await PhotoManager.requestManageMedia();
+  // 用户从设置页返回后再次调用 canManageMedia() 检查是否已授予。
+}
+```
+
+两个方法在 iOS / macOS / OpenHarmony 及 Android 12 以下均返回 `false`。
+`READ_MEDIA_*` 和 `ACCESS_MEDIA_LOCATION` 仍然是前置依赖，
+`MANAGE_MEDIA` 只是移除了系统的确认弹窗。
+
+[manage_media_docs]: https://developer.android.com/reference/android/provider/MediaStore#canManageMedia(android.content.Context)
+
 ### iOS 额外配置
 
 #### 配置系统相册名称的国际化
@@ -939,6 +990,7 @@ PhotoCachingManager().requestCacheAssets(assets: assets, option: option);
 
 ```dart
 // 调用方法会返回被删除的资源，如果全部失败会返回空列表。
+// 不存在的资源 ID 会被忽略。
 final List<String> result = await PhotoManager.editor.deleteWithIds(
   <String>[entity.id],
 );
@@ -1058,6 +1110,47 @@ await PhotoManager.editor.darwin.removeAssetsInAlbum(
 
 ```dart
 PhotoManager.editor.darwin.deletePath();
+```
+
+##### Darwin 专属只读接口（`AssetEntity.darwin` / `AssetPathEntity.darwin`）
+
+PhotoKit 专属的只读能力统一收拢在 `.darwin` 访问器下，避免让公共实体类膨胀。
+在非 Darwin 平台访问 `.darwin` 会抛出 `OSError`，请用 `Platform` 判断后再调用
+（或仅在 iOS/macOS 上使用）。
+
+```dart
+// 云标识在同一 iCloud 图库的多设备间保持稳定（iOS 15+/macOS 12+），
+// 不像每台设备各不相同的 `AssetEntity.id`。
+final String? cloudId = await entity.darwin.cloudIdentifier;
+
+// 批量解析多个资源时优先用批量接口，比在循环里逐个读取高效得多，
+// 返回以 localIdentifier 为键的 map。
+final Map<String, String?> cloudIds =
+    await PhotoManager.plugin.getCloudIdentifiers(<String>[entity.id, ...]);
+
+// 判断资源是否有编辑，以及导出未编辑的原始文件。
+if (await entity.darwin.hasAdjustments) {
+  final File? base = await entity.darwin.baseFile();
+}
+
+// 获取包含某相册/文件夹的父级文件夹，可用于面包屑导航。
+final List<AssetPathEntity> parents = await path.darwin.getParentPathList();
+```
+
+##### 修改资源的创建日期
+
+修改已有资源的创建日期。成功返回更新后的 `AssetEntity`，失败抛出 `StateError`。
+
+- iOS/macOS：更新 `PHAsset.creationDate`。
+- Android Q（API 29）及以上：更新 MediaStore 的 `DATE_TAKEN` 字段
+  （API 28 及以下不支持）。
+
+```dart
+final AssetEntity updated =
+    await PhotoManager.editor.darwin.updateCreationDate( // 或 .android
+  entity: asset,
+  creationDate: DateTime(2023, 1, 15, 10, 30),
+);
 ```
 
 #### 适用于 OpenHarmony 的功能

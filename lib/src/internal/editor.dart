@@ -75,6 +75,10 @@ class Editor {
   /// {@template photo_manager.Editor.LocationWhenSaving}
   /// [latitude] and [longitude] specify the location metadata for the asset.
   /// Both parameters must be provided together or not at all.
+  ///
+  /// On iOS/macOS these parameters are not supported by the core package (which
+  /// no longer links CoreLocation); calling with them throws. Use the
+  /// `photo_manager_location` plugin instead. Android is unaffected.
   /// {@endtemplate}
   ///
   /// {@template photo_manager.Editor.CreationDateWhenSaving}
@@ -311,6 +315,38 @@ class DarwinEditor {
     );
   }
 
+  /// Updates the creation date of the given [entity].
+  ///
+  /// This method modifies the creation date metadata of the asset.
+  /// On iOS/macOS, this updates the `creationDate` property of the asset.
+  ///
+  /// Returns the updated [AssetEntity] with the new creation date if the
+  /// operation was successful; otherwise, throws a [StateError].
+  ///
+  /// Example:
+  /// ```dart
+  /// final AssetEntity updated =
+  ///     await PhotoManager.editor.darwin.updateCreationDate(
+  ///   entity: myAsset,
+  ///   creationDate: DateTime(2023, 1, 15, 10, 30),
+  /// );
+  /// ```
+  Future<AssetEntity> updateCreationDate({
+    required AssetEntity entity,
+    required DateTime creationDate,
+  }) async {
+    final bool result = await plugin.updateCreationDate(
+      entity.id,
+      creationDate,
+    );
+    if (result) {
+      final int timestampInSeconds =
+          creationDate.millisecondsSinceEpoch ~/ 1000;
+      return entity.copyWith(createDateSecond: timestampInSeconds);
+    }
+    throw StateError('Failed to update creation date for asset ${entity.id}');
+  }
+
   /// Save Live Photo to the gallery from the given [imageFile] and [videoFile].
   ///
   /// {@macro photo_manager.Editor.TitleWhenSaving}
@@ -359,6 +395,40 @@ class AndroidEditor {
     );
   }
 
+  /// Updates the creation date of the given [entity].
+  ///
+  /// This method modifies the creation date metadata of the asset.
+  /// On Android Q (API 29) and above, this updates the `DATE_TAKEN` field in
+  /// MediaStore. On Android P (API 28) and below, this method is not supported
+  /// and throws a [StateError].
+  ///
+  /// Returns the updated [AssetEntity] with the new creation date if the
+  /// operation was successful; otherwise, throws a [StateError].
+  ///
+  /// Example:
+  /// ```dart
+  /// final AssetEntity updated =
+  ///     await PhotoManager.editor.android.updateCreationDate(
+  ///   entity: myAsset,
+  ///   creationDate: DateTime(2023, 1, 15, 10, 30),
+  /// );
+  /// ```
+  Future<AssetEntity> updateCreationDate({
+    required AssetEntity entity,
+    required DateTime creationDate,
+  }) async {
+    final bool result = await plugin.updateCreationDate(
+      entity.id,
+      creationDate,
+    );
+    if (result) {
+      final int timestampInSeconds =
+          creationDate.millisecondsSinceEpoch ~/ 1000;
+      return entity.copyWith(createDateSecond: timestampInSeconds);
+    }
+    throw StateError('Failed to update creation date for asset ${entity.id}');
+  }
+
   /// Moves the given [entity] to the specified [target] path.
   ///
   /// Returns `true` if the move was successful; otherwise, `false`.
@@ -397,6 +467,35 @@ class AndroidEditor {
     return plugin.androidMoveAssetsToPath(assetIds, targetPath);
   }
 
+  /// Renames the given [entity] on Android.
+  ///
+  /// The [newTitle] is the new display name of the asset, **including the file
+  /// extension** (e.g. `IMG_001.jpg`). Only the `DISPLAY_NAME` column of the
+  /// MediaStore record is updated; the underlying file is renamed by the
+  /// MediaProvider accordingly.
+  ///
+  /// Behavior by ownership and platform version:
+  /// - Files owned by the app (or under legacy storage, or when the app holds
+  ///   media management access) are renamed silently without any prompt.
+  /// - Files owned by other apps under scoped storage show the system
+  ///   `createWriteRequest` consent dialog on Android 11+ (API 30+).
+  /// - Renaming other apps' files below Android 11 is unsupported and throws.
+  ///
+  /// Returns `true` if the asset was renamed; otherwise `false`.
+  ///
+  /// ```dart
+  /// final ok = await PhotoManager.editor.android.renameAsset(
+  ///   entity: asset,
+  ///   newTitle: 'IMG_001.jpg',
+  /// );
+  /// ```
+  Future<bool> renameAsset({
+    required AssetEntity entity,
+    required String newTitle,
+  }) {
+    return plugin.androidRenameAsset(entity.id, newTitle);
+  }
+
   /// Removes all assets from the gallery that are no longer available on disk.
   ///
   /// This method is intended to be used after manually deleting files from the
@@ -408,6 +507,21 @@ class AndroidEditor {
   /// Move to trash
   Future<List<String>> moveToTrash(List<AssetEntity> list) {
     return plugin.moveToTrash(list);
+  }
+
+  /// Restores the given assets from the Android system trash.
+  ///
+  /// The assets must be instances retained by the caller before they were
+  /// moved to trash. Android hides trashed assets from normal MediaStore
+  /// queries, so they cannot be fetched again through the usual asset APIs.
+  ///
+  /// Android shows a system prompt unless the app has media management access.
+  /// The returned list contains the IDs restored after the user accepts the
+  /// prompt, or is empty if the user cancels it.
+  ///
+  /// This method requires Android 11 (API 30) or newer.
+  Future<List<String>> restoreFromTrash(List<AssetEntity> list) {
+    return plugin.restoreFromTrash(list);
   }
 }
 

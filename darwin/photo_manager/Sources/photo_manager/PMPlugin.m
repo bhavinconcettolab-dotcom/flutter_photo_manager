@@ -201,8 +201,57 @@
 #if TARGET_OS_IOS
 #if __IPHONE_14_0
 
+// `UIApplication.keyWindow` doesn't reflect the right window once an app adopts
+// (or is forced onto, per TN3187) the UIScene life cycle, and it's the only window
+// picking API compatible back to the plugin's iOS 9 deployment target.
+- (nullable UIWindow *)pm_keyWindow {
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) {
+                continue;
+            }
+            UIWindowScene *windowScene = (UIWindowScene *)scene;
+            if (windowScene.activationState != UISceneActivationStateForegroundActive) {
+                continue;
+            }
+            for (UIWindow *window in windowScene.windows) {
+                if (window.isKeyWindow) {
+                    return window;
+                }
+            }
+        }
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return UIApplication.sharedApplication.keyWindow;
+#pragma clang diagnostic pop
+}
+
 - (UIViewController *)getCurrentViewController {
-    UIViewController *controller = UIApplication.sharedApplication.keyWindow.rootViewController;
+    UIViewController *controller = nil;
+
+    // `registrar.viewController` (Flutter 3.38+) is scoped to the FlutterEngine that owns
+    // this plugin instance, so it's the correct pick in multi-engine/add-to-app hosts where
+    // several engines/windows can be alive at once. Dispatched dynamically so the plugin
+    // keeps compiling against older Flutter.framework headers that don't declare it.
+    // Fall back whenever it's unavailable, nil, or stale (a FlutterViewController pushed off
+    // a native nav stack stays attached to its engine, and thus non-nil, until it's
+    // deallocated -- long after its view has left the window).
+    id registrar = privateRegistrar;
+    if ([registrar respondsToSelector:@selector(viewController)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        UIViewController *registrarController = [registrar performSelector:@selector(viewController)];
+#pragma clang diagnostic pop
+        if (registrarController.isViewLoaded && registrarController.view.window != nil) {
+            controller = registrarController;
+        }
+    }
+
+    if (!controller) {
+        controller = [self pm_keyWindow].rootViewController;
+    }
+
     if (controller) {
         UIViewController *result = controller;
         while (1) {
@@ -355,8 +404,14 @@
     if ([method isEqualToString:@"getAssetListPaged"] ||
         [method isEqualToString:@"getAssetListRange"] ||
         [method isEqualToString:@"getFullFile"] ||
+        [method isEqualToString:@"getBaseAdjustmentFile"] ||
+        [method isEqualToString:@"getAdjustmentData"] ||
+        [method isEqualToString:@"getFileSize"] ||
         [method isEqualToString:@"getMediaUrl"] ||
-        [method isEqualToString:@"fetchEntityProperties"]) {
+        [method isEqualToString:@"fetchEntityProperties"] ||
+        [method isEqualToString:@"deleteWithIds"] ||
+        [method isEqualToString:@"removeInAlbum"] ||
+        [method isEqualToString:@"deleteAlbum"]) {
         return QOS_CLASS_USER_INITIATED;
     }
 
@@ -371,10 +426,7 @@
     }
 
     if ([method isEqualToString:@"clearFileCache"] ||
-        [method isEqualToString:@"releaseMemoryCache"] ||
-        [method isEqualToString:@"deleteWithIds"] ||
-        [method isEqualToString:@"removeInAlbum"] ||
-        [method isEqualToString:@"deleteAlbum"]) {
+        [method isEqualToString:@"releaseMemoryCache"]) {
         return QOS_CLASS_BACKGROUND;
     }
 
@@ -605,6 +657,10 @@
                                                    isOrigin:isOrigin
                                                    fileType:fileType];
         [handler reply:title];
+    } else if ([call.method isEqualToString:@"getFileSize"]) {
+        NSString *assetId = call.arguments[@"id"];
+        NSUInteger fileSize = [manager getFileSizeWithAssetId:assetId];
+        [handler reply:@(fileSize)];
     } else if ([call.method isEqualToString:@"getMimeTypeAsync"]) {
         NSString *assetId = call.arguments[@"id"];
         NSString *mimeType = [manager getMimeTypeAsyncWithAssetId:assetId];
@@ -630,6 +686,40 @@
         NSObject <PMBaseFilter> *option = [PMConvertUtils convertMapToOptionContainer:optionMap];
 
         NSArray<PMAssetPathEntity *> *array = [manager getSubPathWithId:galleryId type:type albumType:albumType option:option];
+        NSDictionary *pathData = [PMConvertUtils convertPathToMap:array];
+
+        [handler reply:@{@"list": pathData}];
+    } else if ([@"getCloudIdentifiers" isEqualToString:call.method]) {
+        NSArray<NSString *> *ids = call.arguments[@"ids"];
+        NSDictionary<NSString *, id> *mapping = [manager getCloudIdentifiersWithIds:ids];
+        [handler reply:mapping];
+    } else if ([@"hasAdjustments" isEqualToString:call.method]) {
+        NSString *assetId = call.arguments[@"id"];
+        BOOL hasAdjustments = [manager hasAdjustmentsWithId:assetId];
+        [handler reply:@(hasAdjustments)];
+    } else if ([@"getBaseAdjustmentFile" isEqualToString:call.method]) {
+        NSString *assetId = call.arguments[@"id"];
+        BOOL isOrigin = [call.arguments[@"isOrigin"] boolValue];
+        AVFileType fileType = [PMConvertUtils convertNumberToAVFileType:[call.arguments[@"darwinFileType"] intValue]];
+        PMProgressHandler *progressHandler = [self getProgressHandlerFromDict:call.arguments];
+        [manager getBaseAdjustmentFileWithId:assetId
+                                    isOrigin:isOrigin
+                                    fileType:fileType
+                               resultHandler:handler
+                             progressHandler:progressHandler];
+    } else if ([@"getAdjustmentData" isEqualToString:call.method]) {
+        NSString *assetId = call.arguments[@"id"];
+        PMProgressHandler *progressHandler = [self getProgressHandlerFromDict:call.arguments];
+        [manager getAdjustmentDataWithId:assetId
+                           resultHandler:handler
+                         progressHandler:progressHandler];
+    } else if ([@"getParentPath" isEqualToString:call.method]) {
+        NSString *galleryId = call.arguments[@"id"];
+        int type = [call.arguments[@"type"] intValue];
+        int albumType = [call.arguments[@"albumType"] intValue];
+        NSObject <PMBaseFilter> *option = [PMConvertUtils convertMapToOptionContainer:call.arguments[@"option"]];
+
+        NSArray<PMAssetPathEntity *> *array = [manager getParentPathWithId:galleryId type:type albumType:albumType option:option];
         NSDictionary *pathData = [PMConvertUtils convertPathToMap:array];
 
         [handler reply:@{@"list": pathData}];
@@ -687,6 +777,16 @@
         NSString *id = call.arguments[@"id"];
         BOOL favorite = [call.arguments[@"favorite"] boolValue];
         [manager favoriteWithId:id favorite:favorite block:^(BOOL result, NSObject *error) {
+            if (error) {
+                [handler replyError:error];
+            } else {
+                [handler reply:@(result)];
+            }
+        }];
+    } else if ([@"updateCreationDate" isEqualToString:call.method]) {
+        NSString *id = call.arguments[@"id"];
+        NSNumber *timestamp = call.arguments[@"timestamp"];
+        [manager updateCreationDateWithId:id timestamp:timestamp block:^(BOOL result, NSObject *error) {
             if (error) {
                 [handler replyError:error];
             } else {

@@ -13,6 +13,7 @@ import com.fluttercandies.photo_manager.core.entity.PermissionResult
 import com.fluttercandies.photo_manager.core.entity.ThumbLoadOption
 import com.fluttercandies.photo_manager.core.entity.filter.FilterOption
 import com.fluttercandies.photo_manager.core.utils.ConvertUtils
+import com.fluttercandies.photo_manager.core.utils.MediaStoreUtils
 import com.fluttercandies.photo_manager.permission.PermissionsListener
 import com.fluttercandies.photo_manager.permission.PermissionsUtils
 import com.fluttercandies.photo_manager.util.LogUtils
@@ -53,6 +54,18 @@ class PhotoManagerPlugin(
                 grantedPermissions: MutableList<String>,
                 needPermissions: MutableList<String>,
             ) {
+            }
+
+            override fun onLimitedSelectionChanged() {
+                // Send a notification to Flutter that the media library has changed
+                // so that any listeners can refresh their asset lists
+                notifyChannel.onOuterChange(
+                    null,
+                    "update",
+                    null,
+                    null,
+                    0
+                )
             }
         }
     }
@@ -336,6 +349,14 @@ class PhotoManagerPlugin(
                     resultHandler.reply(it.value)
                 }
             }
+
+            Methods.canManageMedia -> {
+                resultHandler.reply(permissionsUtils.canManageMedia(applicationContext))
+            }
+
+            Methods.requestManageMedia -> {
+                resultHandler.reply(permissionsUtils.requestManageMedia(applicationContext))
+            }
         }
     }
 
@@ -414,6 +435,11 @@ class PhotoManagerPlugin(
                 val isOrigin =
                     if (!needLocationPermission) false else call.argument<Boolean>("isOrigin")!!
                 photoManager.getFile(id, isOrigin, resultHandler)
+            }
+
+            Methods.getFileSize -> {
+                val id = call.argument<String>("id")!!
+                resultHandler.reply(photoManager.getFileSize(id))
             }
 
             Methods.getOriginBytes -> {
@@ -572,6 +598,19 @@ class PhotoManagerPlugin(
                 favoriteManager.favoriteAsset(photoManager.getUri(assetId), isFavorite, resultHandler)
             }
 
+            Methods.updateCreationDate -> {
+                val assetId = call.argument<String>("id")!!
+                // Sent as seconds; arrives as Int or Long depending on magnitude,
+                // so read it as a Number before converting.
+                val timestamp = call.argument<Number>("timestamp")!!.toLong()
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    LogUtils.error("The API 29 or lower do not support updating DATE_TAKEN.")
+                    resultHandler.reply(false)
+                    return
+                }
+                photoManager.updateCreationDate(assetId, timestamp, resultHandler)
+            }
+
             Methods.copyAsset -> {
                 val assetId = call.argument<String>("assetId")!!
                 val galleryId = call.argument<String>("galleryId")!!
@@ -610,19 +649,35 @@ class PhotoManagerPlugin(
                 }
             }
 
+            Methods.renameAsset -> {
+                val assetId = call.argument<String>("id")!!
+                val newName = call.argument<String>("newName")!!
+                try {
+                    val uri = photoManager.getUri(assetId)
+                    writeManager.renameAsset(uri, newName, resultHandler)
+                } catch (e: Exception) {
+                    LogUtils.error("renameAsset failed", e)
+                    resultHandler.replyError("renameAsset failed", message = e.message)
+                }
+            }
+
             Methods.deleteWithIds -> {
                 try {
                     val ids = call.argument<List<String>>("ids")!!
+                    // IDs that no longer exist are ignored, as on other platforms.
+                    val idUriMap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        collectDeleteUris(ids, photoManager::getUriOrNull)
+                    } else {
+                        LinkedHashMap<String, Uri>()
+                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        val uris = ids.map { photoManager.getUri(it) }.toList()
-                        deleteManager.deleteInApi30(uris, resultHandler)
-                    } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
-                        val idUriMap = HashMap<String, Uri?>()
-                        for (id in ids) {
-                            val uri = photoManager.getUri(id)
-                            idUriMap[id] = uri
+                        if (idUriMap.isEmpty()) {
+                            resultHandler.reply(emptyList<String>())
+                        } else {
+                            deleteManager.deleteInApi30(idUriMap, resultHandler)
                         }
-                        deleteManager.deleteJustInApi29(idUriMap, resultHandler)
+                    } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+                        deleteManager.deleteJustInApi29(HashMap<String, Uri?>(idUriMap), resultHandler)
                     } else {
                         deleteManager.deleteInApi28(ids)
                         resultHandler.reply(ids)
@@ -650,6 +705,37 @@ class PhotoManagerPlugin(
                 } catch (e: Exception) {
                     LogUtils.error("deleteWithIds failed", e)
                     resultHandler.replyError("deleteWithIds failed")
+                }
+            }
+
+            Methods.restoreFromTrash -> {
+                try {
+                    val ids = call.argument<List<String>>("ids")!!
+                    val types = call.argument<List<Int>>("types")!!
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        require(ids.size == types.size) {
+                            "restoreFromTrash requires one asset type for each ID"
+                        }
+                        val uris = ids.mapIndexed { index, id ->
+                            MediaStoreUtils.getUri(
+                                id.toLong(),
+                                MediaStoreUtils.convertTypeToMediaType(types[index])
+                            )
+                        }
+                        deleteManager.restoreFromTrashInApi30(uris, resultHandler)
+                    } else {
+                        LogUtils.error("Restoring from trash requires Android 11+ (API 30+).")
+                        resultHandler.replyError(
+                            "restoreFromTrash requires Android 11+ (API 30+).",
+                            "Current API level: ${Build.VERSION.SDK_INT}",
+                            UnsupportedOperationException(
+                                "MediaStore trash is unavailable below Android 11."
+                            )
+                        )
+                    }
+                } catch (e: Exception) {
+                    LogUtils.error("restoreFromTrash failed", e)
+                    resultHandler.replyError("restoreFromTrash failed", message = e.message)
                 }
             }
 

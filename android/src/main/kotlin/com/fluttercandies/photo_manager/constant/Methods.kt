@@ -12,6 +12,8 @@ class Methods {
         const val releaseMemoryCache = "releaseMemoryCache"
         const val ignorePermissionCheck = "ignorePermissionCheck"
         const val getPermissionState = "getPermissionState"
+        const val canManageMedia = "canManageMedia"
+        const val requestManageMedia = "requestManageMedia"
 
         fun isNotNeedPermissionMethod(method: String): Boolean {
             return method in arrayOf(
@@ -23,6 +25,8 @@ class Methods {
                 releaseMemoryCache,
                 ignorePermissionCheck,
                 getPermissionState,
+                canManageMedia,
+                requestManageMedia,
             )
         }
         // Not need permission methods end
@@ -68,6 +72,7 @@ class Methods {
         const val cancelCacheRequests = "cancelCacheRequests"
         const val assetExists = "assetExists"
         const val getFullFile = "getFullFile"
+        const val getFileSize = "getFileSize"
         const val getOriginBytes = "getOriginBytes"
         const val getMediaUrl = "getMediaUrl"
         const val fetchEntityProperties = "fetchEntityProperties"
@@ -78,6 +83,7 @@ class Methods {
 
         const val deleteWithIds = "deleteWithIds"
         const val moveToTrash = "moveToTrash"
+        const val restoreFromTrash = "restoreFromTrash"
 
         const val saveImage = "saveImage"
         const val saveImageWithPath = "saveImageWithPath"
@@ -88,6 +94,8 @@ class Methods {
         const val moveAssetsToPath = "moveAssetsToPath"
         const val removeNoExistsAssets = "removeNoExistsAssets"
         const val getColumnNames = "getColumnNames"
+        const val updateCreationDate = "updateCreationDate"
+        const val renameAsset = "renameAsset"
 
         private val needMediaLocationMethods = arrayOf(
             getLatLng,

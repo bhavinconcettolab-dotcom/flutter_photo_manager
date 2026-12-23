@@ -11,18 +11,21 @@ let packageName = "photo_manager"
 let package = Package(
   name: packageName,
   platforms: [
-    .iOS("9.0"),
+    .iOS("13.0"),
     .macOS("10.15")
   ],
   products: [
-    .library(
-      name: "photo-manager", targets: [packageName])
+    .library(name: "photo-manager", targets: [packageName])
   ],
-  dependencies: [],
+  dependencies: [
+    .package(name: "FlutterFramework", path: "../FlutterFramework")
+  ],
   targets: [
     .target(
       name: packageName,
-      dependencies: [],
+      dependencies: [
+        .product(name: "FlutterFramework", package: "FlutterFramework")
+      ],
       resources: [
         .process("Resources")
       ],

@@ -41,30 +41,26 @@
 }
 
 - (NSString *)title {
+    // Avoid KVC into the private `PHAsset.filename` selector; App Store's static
+    // scanner flags references to it. `PHAssetResource.originalFilename` is the
+    // only public API for obtaining an asset's filename.
     PMLogUtils *logger = [PMLogUtils sharedInstance];
-    [logger info:@"get title start"];
-    @try {
-        NSString *result = [self valueForKey:@"filename"];
-        [logger info:@"get title from kvo"];
-        return result;
-    } @catch (NSException *exception) {
-        [logger info: @"get title from PHAssetResource"];
-        NSArray *array = [PHAssetResource assetResourcesForAsset:self];
-        for (PHAssetResource *resource in array) {
-            if ([self isImage] && resource.type == PHAssetResourceTypePhoto) {
-                return resource.originalFilename;
-            } else if ([self isVideo] && resource.type == PHAssetResourceTypeVideo) {
-                return resource.originalFilename;
-            }
+    [logger info:@"get title from PHAssetResource"];
+    NSArray *array = [PHAssetResource assetResourcesForAsset:self];
+    for (PHAssetResource *resource in array) {
+        if ([self isImage] && resource.type == PHAssetResourceTypePhoto) {
+            return resource.originalFilename;
+        } else if ([self isVideo] && resource.type == PHAssetResourceTypeVideo) {
+            return resource.originalFilename;
         }
-        
-        PHAssetResource *firstRes = array.firstObject;
-        if (firstRes) {
-            return firstRes.originalFilename;
-        }
-        
-        return @"";
     }
+
+    PHAssetResource *firstRes = array.firstObject;
+    if (firstRes) {
+        return firstRes.originalFilename;
+    }
+
+    return @"";
 }
 
 - (NSString *)filenameWithOptions:(int)subtype isOrigin:(BOOL)isOrigin fileType:(AVFileType)fileType {
@@ -187,7 +183,7 @@
     }
     
     if (filtered.count == 1) {
-        return resources[0];
+        return filtered[0];
     }
     
     for (PHAssetResource *res in filtered) {
@@ -203,6 +199,37 @@
         }
         if (self.mediaType == PHAssetMediaTypeVideo &&
             res.type == PHAssetResourceTypeFullSizeVideo) {
+            return res;
+        }
+    }
+    return nil;
+}
+
+- (PHAssetResource *)getOriginalResource {
+    NSArray<PHAssetResource *> *resources = [PHAssetResource assetResourcesForAsset:self];
+    for (PHAssetResource *res in resources) {
+        if (!res.isValid) {
+            continue;
+        }
+        if (self.isImage && res.type == PHAssetResourceTypePhoto) {
+            return res;
+        }
+        if (self.isVideo && res.type == PHAssetResourceTypeVideo) {
+            return res;
+        }
+        if (self.isAudio && res.type == PHAssetResourceTypeAudio) {
+            return res;
+        }
+    }
+    // No distinct original resource (asset is unedited or only exposes a
+    // rendered resource), fall back to the current resource.
+    return [self getCurrentResource];
+}
+
+- (PHAssetResource *)getAdjustmentDataResource {
+    NSArray<PHAssetResource *> *resources = [PHAssetResource assetResourcesForAsset:self];
+    for (PHAssetResource *res in resources) {
+        if (res.type == PHAssetResourceTypeAdjustmentData) {
             return res;
         }
     }
@@ -236,26 +263,109 @@
 }
 
 - (PHAssetResource *)getLivePhotosResource {
+    NSArray<PHAssetResource *> *candidates = [self candidateResourcesForFetch:NO livePhoto:YES];
+    return candidates.firstObject;
+}
+
+- (NSArray<PHAssetResource *> *)candidateResourcesForFetch:(BOOL)isOrigin
+                                                 livePhoto:(BOOL)livePhoto {
     NSArray<PHAssetResource *> *resources = [PHAssetResource assetResourcesForAsset:self];
     if (resources.count == 0) {
-        return nil;
+        return @[];
     }
-    if (@available(iOS 9.1, *)) {
-        PHAssetResource *paired;
-        PHAssetResource *fullSizePaired;
+
+    // Collect the resources matching each interesting type. There can be at
+    // most one of each type per asset in practice, but if PhotoKit ever
+    // exposes more than one we keep the first (`isCurrent` in a later pass
+    // would be the tiebreaker, but PhotoKit does not surface it here).
+    PHAssetResource *primary;         // .photo / .video / .pairedVideo
+    PHAssetResource *fullSize;        // .fullSizePhoto / .fullSizeVideo / .fullSizePairedVideo
+    PHAssetResource *adjustmentBase;  // .adjustmentBasePhoto / .adjustmentBaseVideo / .adjustmentBasePairedVideo
+    PHAssetResource *alternate;       // .alternatePhoto (RAW+JPEG pair)
+
+    if (livePhoto) {
         for (PHAssetResource *r in resources) {
-            if (r.type == PHAssetResourceTypePairedVideo && !paired) {
-                paired = r;
-                continue;
-            }
-            if (r.type == PHAssetResourceTypeFullSizePairedVideo && !fullSizePaired) {
-                fullSizePaired = r;
-                continue;
+            if (!r.isValid) continue;
+            switch (r.type) {
+                case PHAssetResourceTypePairedVideo:
+                    if (!primary) primary = r;
+                    break;
+                case PHAssetResourceTypeFullSizePairedVideo:
+                    if (!fullSize) fullSize = r;
+                    break;
+                default:
+                    if (@available(iOS 10.0, macOS 10.15, *)) {
+                        if (r.type == PHAssetResourceTypeAdjustmentBasePairedVideo && !adjustmentBase) {
+                            adjustmentBase = r;
+                        }
+                    }
+                    break;
             }
         }
-        return fullSizePaired ?: paired;
+    } else if (self.isImage) {
+        for (PHAssetResource *r in resources) {
+            if (!r.isValid) continue;
+            switch (r.type) {
+                case PHAssetResourceTypePhoto:
+                    if (!primary) primary = r;
+                    break;
+                case PHAssetResourceTypeFullSizePhoto:
+                    if (!fullSize) fullSize = r;
+                    break;
+                case PHAssetResourceTypeAdjustmentBasePhoto:
+                    if (!adjustmentBase) adjustmentBase = r;
+                    break;
+                case PHAssetResourceTypeAlternatePhoto:
+                    if (!alternate) alternate = r;
+                    break;
+                default:
+                    break;
+            }
+        }
+    } else if (self.isVideo) {
+        for (PHAssetResource *r in resources) {
+            if (!r.isValid) continue;
+            switch (r.type) {
+                case PHAssetResourceTypeVideo:
+                    if (!primary) primary = r;
+                    break;
+                case PHAssetResourceTypeFullSizeVideo:
+                    if (!fullSize) fullSize = r;
+                    break;
+                default:
+                    if (@available(iOS 13.0, macOS 10.15, *)) {
+                        if (r.type == PHAssetResourceTypeAdjustmentBaseVideo && !adjustmentBase) {
+                            adjustmentBase = r;
+                        }
+                    }
+                    break;
+            }
+        }
+    } else if (self.isAudio) {
+        for (PHAssetResource *r in resources) {
+            if (!r.isValid) continue;
+            if (r.type == PHAssetResourceTypeAudio && !primary) {
+                primary = r;
+            }
+        }
     }
-    return nil;
+
+    NSMutableArray<PHAssetResource *> *ordered = [NSMutableArray arrayWithCapacity:4];
+    // Order: rendered ("fullSize") → primary → adjustment base → alternate.
+    // The fullSize resource is the one Photos shows the user for an edited
+    // asset, so preferring it first keeps the file exports "what you see is
+    // what you get". For unedited assets it is absent, so the primary
+    // resource is selected in practice. Note this is not a byte-for-byte
+    // reproduction of `getCurrentResource` on `main`, which used the private
+    // `isCurrent` KVC key as an additional tiebreaker; edge cases where
+    // `isCurrent` sits on the primary instead of the fullSize will see
+    // different first-choice bytes here, though the walker's later
+    // candidates cover the same set.
+    if (fullSize) [ordered addObject:fullSize];
+    if (primary) [ordered addObject:primary];
+    if (adjustmentBase) [ordered addObject:adjustmentBase];
+    if (alternate) [ordered addObject:alternate];
+    return ordered;
 }
 
 @end

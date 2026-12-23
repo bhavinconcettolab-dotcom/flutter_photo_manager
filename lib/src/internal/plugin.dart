@@ -29,6 +29,24 @@ mixin BasePlugin {
   final Map<String, dynamic> onlyAddPermission = <String, dynamic>{
     'onlyAddPermission': true,
   };
+
+  void _injectProgressHandlerParams(
+    Map<String, dynamic> params,
+    PMProgressHandler? progressHandler,
+  ) {
+    if (progressHandler != null) {
+      params['progressHandler'] = progressHandler.channelIndex;
+    }
+  }
+
+  void _setCancelToken(
+    Map<String, dynamic> params,
+    PMCancelToken? cancelToken,
+  ) {
+    if (cancelToken != null) {
+      params[PMConstants.cancelTokenKey] = cancelToken.key;
+    }
+  }
 }
 
 class PMMethodChannel extends MethodChannel {
@@ -163,6 +181,7 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
     PMFilter? filterOption,
     required PMPathFilter pathFilterOption,
   }) async {
+    _throwIfCustomFilterNotSupported(filterOption);
     if (onlyAll) {
       hasAll = true;
     }
@@ -194,6 +213,7 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
   }
 
   Future<int> getAssetCountFromPath(AssetPathEntity path) async {
+    _throwIfCustomFilterNotSupported(path.filterOption);
     final int result = await _channel.invokeMethod(
       PMConstants.mGetAssetCountFromPath,
       <String, dynamic>{
@@ -216,6 +236,7 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
     int size = 15,
     RequestType type = RequestType.common,
   }) async {
+    _throwIfCustomFilterNotSupported(optionGroup);
     final Map result = await _channel.invokeMethod(
       PMConstants.mGetAssetListPaged,
       <String, dynamic>{
@@ -240,6 +261,7 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
     required int end,
     required PMFilter? optionGroup,
   }) async {
+    _throwIfCustomFilterNotSupported(optionGroup);
     final Map map = await _channel.invokeMethod(
       PMConstants.mGetAssetListRange,
       <String, dynamic>{
@@ -251,24 +273,6 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
       },
     );
     return ConvertUtils.convertToAssetList(map.cast());
-  }
-
-  void _injectProgressHandlerParams(
-    Map<String, dynamic> params,
-    PMProgressHandler? progressHandler,
-  ) {
-    if (progressHandler != null) {
-      params['progressHandler'] = progressHandler.channelIndex;
-    }
-  }
-
-  void _setCancelToken(
-    Map<String, dynamic> params,
-    PMCancelToken? cancelToken,
-  ) {
-    if (cancelToken != null) {
-      params[PMConstants.cancelTokenKey] = cancelToken.key;
-    }
   }
 
   /// Get thumbnail of asset id.
@@ -348,6 +352,7 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
     RequestType type,
     PMFilter? optionGroup,
   ) {
+    _throwIfCustomFilterNotSupported(optionGroup);
     return _channel.invokeMethod(
       PMConstants.mFetchPathProperties,
       <String, dynamic>{
@@ -401,6 +406,7 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
     DateTime? creationDate,
   }) async {
     _throwIfOrientationInvalid(orientation);
+    _throwIfLocationUnsupportedOnDarwin(latitude, longitude);
     final Map result = await _channel.invokeMethod(
       PMConstants.mSaveImage,
       <String, dynamic>{
@@ -430,6 +436,7 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
     DateTime? creationDate,
   }) async {
     _throwIfOrientationInvalid(orientation);
+    _throwIfLocationUnsupportedOnDarwin(latitude, longitude);
     final File file = File(inputFilePath);
     if (!file.existsSync()) {
       throw ArgumentError('The input file $inputFilePath does not exists.');
@@ -468,6 +475,7 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
     double? longitude,
     DateTime? creationDate,
   }) async {
+    _throwIfLocationUnsupportedOnDarwin(latitude, longitude);
     _throwIfOrientationInvalid(orientation);
     if (!inputFile.existsSync()) {
       throw ArgumentError('The input file ${inputFile.path} does not exists.');
@@ -546,17 +554,26 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
     PMDarwinAVFileType? darwinFileType,
   }) async {
     if (Platform.isIOS || Platform.isMacOS) {
-      return await _channel.invokeMethod(
-        PMConstants.mGetTitleAsync,
-        <String, dynamic>{
-          'id': entity.id,
-          'subtype': subtype,
-          'isOrigin': isOrigin,
-          'darwinFileType': darwinFileType?.value ?? 0,
-        },
-      );
+      return await _channel.invokeMethod<String>(
+            PMConstants.mGetTitleAsync,
+            <String, dynamic>{
+              'id': entity.id,
+              'subtype': subtype,
+              'isOrigin': isOrigin,
+              'darwinFileType': darwinFileType?.value ?? 0,
+            },
+          ) ??
+          '';
     }
     return entity.title ?? '';
+  }
+
+  Future<int> getFileSize(AssetEntity entity) async {
+    final int? size = await _channel.invokeMethod<int>(
+      PMConstants.mGetFileSize,
+      <String, dynamic>{'id': entity.id},
+    );
+    return size ?? 0;
   }
 
   Future<String?> getMediaUrl(
@@ -579,6 +596,7 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
   Future<List<AssetPathEntity>> getSubPathEntities(
     AssetPathEntity pathEntity,
   ) async {
+    _throwIfCustomFilterNotSupported(pathEntity.filterOption);
     if (PlatformUtils.isOhos) {
       return <AssetPathEntity>[];
     }
@@ -629,6 +647,17 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
     return result == true;
   }
 
+  Future<bool> updateCreationDate(String id, DateTime creationDate) async {
+    final bool? result = await _channel.invokeMethod(
+      PMConstants.mUpdateCreationDate,
+      <String, dynamic>{
+        'id': id,
+        'timestamp': creationDate.millisecondsSinceEpoch ~/ 1000,
+      },
+    );
+    return result == true;
+  }
+
   Future<void> ignorePermissionCheck(bool ignore) {
     return _channel.invokeMethod(
       PMConstants.mIgnorePermissionCheck,
@@ -674,6 +703,26 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
     }
   }
 
+  Future<bool> canManageMedia() async {
+    if (!Platform.isAndroid) {
+      return false;
+    }
+    final bool? result = await _channel.invokeMethod<bool>(
+      PMConstants.mCanManageMedia,
+    );
+    return result ?? false;
+  }
+
+  Future<bool> requestManageMedia() async {
+    if (!Platform.isAndroid) {
+      return false;
+    }
+    final bool? result = await _channel.invokeMethod<bool>(
+      PMConstants.mRequestManageMedia,
+    );
+    return result ?? false;
+  }
+
   Future<String?> getMimeTypeAsync(AssetEntity entity) async {
     if (Platform.isAndroid || PlatformUtils.isOhos) {
       return entity.mimeType;
@@ -708,6 +757,7 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
     PMFilter? filterOption,
     RequestType type = RequestType.common,
   }) async {
+    _throwIfCustomFilterNotSupported(filterOption);
     final filter = filterOption ?? PMFilter.defaultValue();
     final count = await _channel.invokeMethod(
       PMConstants.mGetAssetCount,
@@ -725,6 +775,7 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
     RequestType type = RequestType.common,
     PMFilter? filterOption,
   }) async {
+    _throwIfCustomFilterNotSupported(filterOption);
     final filter = filterOption ?? PMFilter.defaultValue();
     final Map result = await _channel.invokeMethod(
       PMConstants.mGetAssetsByRange,
@@ -804,6 +855,27 @@ class PhotoManagerPlugin with BasePlugin, IosPlugin, AndroidPlugin, OhosPlugin {
     return _channel.invokeMethod(
       PMConstants.mCancelAllRequest,
     );
+  }
+
+  /// Validates if the [filter] is supported on the current platform.
+  ///
+  /// For [CustomFilter], it's only supported on Android, iOS, macOS, and Ohos.
+  ///
+  /// In the test environment, we allow all platforms to bypass this check
+  /// to ensure the package can be tested and built in CI environments (like Linux).
+  void _throwIfCustomFilterNotSupported(PMFilter? filter) {
+    if (filter == null || filter.type != BaseFilterType.custom) {
+      return;
+    }
+    final isSupported = Platform.isAndroid ||
+        Platform.isIOS ||
+        Platform.isMacOS ||
+        PlatformUtils.isOhos;
+    if (!isSupported && !Platform.environment.containsKey('FLUTTER_TEST')) {
+      throw UnsupportedError(
+        'CustomFilter is not supported on ${Platform.operatingSystem}',
+      );
+    }
   }
 }
 
@@ -914,9 +986,110 @@ mixin IosPlugin on BasePlugin {
     );
     return result['errorMsg'] == null;
   }
+
+  /// Resolve the stable cloud identifiers for the given [ids] (localIdentifiers).
+  ///
+  /// Returns a map keyed by the input localIdentifier. A value is `null` when
+  /// the asset has no cloud identifier. Returns an empty map on unsupported
+  /// platforms (non-Darwin, iOS < 15, macOS < 12).
+  ///
+  /// Backed by `PHPhotoLibrary.cloudIdentifierMappingsForLocalIdentifiers`.
+  Future<Map<String, String?>> getCloudIdentifiers(List<String> ids) async {
+    if (!(Platform.isIOS || Platform.isMacOS)) {
+      return <String, String?>{};
+    }
+    final Map result = await _channel.invokeMethod(
+      PMConstants.mGetCloudIdentifiers,
+      <String, dynamic>{'ids': ids},
+    );
+    return result.map(
+      (key, value) => MapEntry(key as String, value as String?),
+    );
+  }
+
+  /// Whether the asset with [id] contains adjustment (edit) data.
+  ///
+  /// Backed by `PHAsset.hasAdjustments` (iOS/macOS 15+) with a resource-based
+  /// fallback on older systems.
+  Future<bool> hasAdjustments(String id) async {
+    assert(Platform.isIOS || Platform.isMacOS);
+    final bool? result = await _channel.invokeMethod<bool>(
+      PMConstants.mHasAdjustments,
+      <String, dynamic>{'id': id},
+    );
+    return result ?? false;
+  }
+
+  /// Export the base (unedited) file of the asset with [id].
+  ///
+  /// Mirrors [getFullFile] but targets the base adjustment resource.
+  Future<String?> getBaseAdjustmentFile(
+    String id, {
+    bool isOrigin = true,
+    PMProgressHandler? progressHandler,
+    PMDarwinAVFileType? darwinFileType,
+    PMCancelToken? cancelToken,
+  }) async {
+    assert(Platform.isIOS || Platform.isMacOS);
+    final params = <String, dynamic>{
+      'id': id,
+      'isOrigin': isOrigin,
+      'darwinFileType': darwinFileType?.value ?? 0,
+    };
+    _injectProgressHandlerParams(params, progressHandler);
+    _setCancelToken(params, cancelToken);
+    return _channel.invokeMethod(PMConstants.mGetBaseAdjustmentFile, params);
+  }
+
+  Future<typed_data.Uint8List?> getAdjustmentData(
+    String id, {
+    PMProgressHandler? progressHandler,
+  }) async {
+    assert(Platform.isIOS || Platform.isMacOS);
+    final params = <String, dynamic>{'id': id};
+    _injectProgressHandlerParams(params, progressHandler);
+    return _channel.invokeMethod(PMConstants.mGetAdjustmentData, params);
+  }
+
+  /// Request the parent folders containing [pathEntity].
+  ///
+  /// Mirrors [getSubPathEntities] but walks up the hierarchy. Backed by
+  /// `PHCollectionList.fetchCollectionListsContainingCollection:`.
+  Future<List<AssetPathEntity>> getParentPathEntities(
+    AssetPathEntity pathEntity,
+  ) async {
+    assert(Platform.isIOS || Platform.isMacOS);
+    final Map result = await _channel.invokeMethod(
+      PMConstants.mGetParentPath,
+      <String, dynamic>{
+        'id': pathEntity.id,
+        'type': pathEntity.type.value,
+        'albumType': pathEntity.albumType,
+        'option': pathEntity.filterOption?.toMap(),
+      },
+    );
+    final items = result['list'] as Map;
+    return ConvertUtils.convertToPathList(
+      items.cast(),
+      type: pathEntity.type,
+      filterOption: pathEntity.filterOption,
+    );
+  }
 }
 
 mixin AndroidPlugin on BasePlugin {
+  Future<List<String>> restoreFromTrash(List<AssetEntity> list) async {
+    assert(Platform.isAndroid);
+    final List result = await _channel.invokeMethod(
+      PMConstants.mRestoreFromTrash,
+      <String, dynamic>{
+        'ids': list.map((e) => e.id).toList(),
+        'types': list.map((e) => e.typeInt).toList(),
+      },
+    );
+    return result.cast<String>();
+  }
+
   Future<void> forceOldApi() async {
     assert(Platform.isAndroid);
     if (Platform.isAndroid) {
@@ -957,6 +1130,21 @@ mixin AndroidPlugin on BasePlugin {
         'assetIds': assetIds,
         'targetPath': targetPath,
       },
+    );
+    return result == true;
+  }
+
+  /// Rename the given [assetId] on Android.
+  ///
+  /// [newTitle] is the new display name, including the file extension
+  /// (e.g. "IMG_001.jpg"). Files owned by the app are renamed silently; files
+  /// owned by other apps prompt the user for write consent on Android 11+.
+  ///
+  /// Returns true if the operation was successful, false otherwise.
+  Future<bool> androidRenameAsset(String assetId, String newTitle) async {
+    final result = await _channel.invokeMethod(
+      PMConstants.mRenameAsset,
+      <String, dynamic>{'id': assetId, 'newName': newTitle},
     );
     return result == true;
   }
@@ -1003,4 +1191,17 @@ void _throwIfOrientationInvalid(int? value) {
     'The given orientation is invalid, '
     'allowed values are 0, 90, 180, 270, and null.',
   );
+}
+
+void _throwIfLocationUnsupportedOnDarwin(double? latitude, double? longitude) {
+  if ((latitude != null || longitude != null) &&
+      (Platform.isIOS || Platform.isMacOS)) {
+    throw PlatformException(
+      code: 'location-save-unsupported',
+      message: 'Saving with latitude/longitude is not supported in the core '
+          'package on iOS/macOS because it no longer links CoreLocation. '
+          'Install the photo_manager_location plugin to keep this capability. '
+          'See: https://github.com/fluttercandies/flutter_photo_manager_plugins',
+    );
+  }
 }

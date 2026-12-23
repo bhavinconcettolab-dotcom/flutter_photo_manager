@@ -34,7 +34,7 @@ android {
 
     defaultConfig {
         applicationId "com.fluttercandies.photo_manager_example"
-        minSdkVersion 21
+        minSdkVersion flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
@@ -67,6 +67,6 @@ flutter {
 }
 
 dependencies {
-    implementation 'com.github.bumptech.glide:glide:4.15.1'
-    kapt 'com.github.bumptech.glide:compiler:4.15.1'
+    implementation 'com.github.bumptech.glide:glide:4.16.0'
+    kapt 'com.github.bumptech.glide:compiler:4.16.0'
 }

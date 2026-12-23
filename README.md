@@ -148,6 +148,12 @@ import 'package:photo_manager/photo_manager.dart';
 Minimum platform versions:
 **Android 16, iOS 9.0, macOS 10.15**.
 
+> [!NOTE]
+> The iOS 9.0 minimum applies to CocoaPods builds. When building with Swift
+> Package Manager, the iOS minimum is **13.0**, to match the iOS 13.0
+> requirement of Flutter's generated `FlutterFramework` SwiftPM package on
+> recent Flutter SDKs. The macOS minimum (10.15) is the same for both.
+
 - Android: [Android config preparation](#android-config-preparation).
 - iOS: [iOS config preparation](#ios-config-preparation).
 - macOS: Pretty much the same with iOS.
@@ -289,6 +295,24 @@ Android 14 (API 34) has also introduced the concept of limited assets similar to
 However, there is a slight difference in behavior (based on the emulator):
 On Android, the access permission to a certain resource cannot be revoked once it is granted,
 even if it hasn't been selected when using `presentLimited` in future actions.
+
+##### Handling a limited grant that doesn't match the requested type
+
+Neither iOS nor Android exposes which media kinds are inside the current limited
+selection. If your app requests `RequestType.image` but the user picked only
+videos while granting limited access, permission will still resolve to
+`PermissionState.limited`, and querying images will legitimately return zero
+results — the same as if the library truly had no images.
+
+The recommended recovery is to prompt for reselection when this happens:
+
+```dart
+if (state == PermissionState.limited) {
+  // On Android 14+, `type` filters the picker to only the media kinds you need.
+  // On iOS the picker cannot be filtered by type and `type` is ignored.
+  await PhotoManager.presentLimited(type: RequestType.image);
+}
+```
 
 ### Get albums/folders (`AssetPathEntity`)
 
@@ -902,7 +926,7 @@ rootProject.allprojects {
             resolutionStrategy.eachDependency { details ->
                 if (details.requested.group == 'com.github.bumptech.glide'
                         && details.requested.name.contains('glide')) {
-                    details.useVersion '4.15.1'
+                    details.useVersion '4.16.0'
                 }
             }
         }
@@ -940,6 +964,40 @@ even if your `targetSdkVersion` and `compileSdkVersion` is not `33`:
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" /> <!-- If you want to read audio-->
 </manifest>
 ```
+
+#### Android 12 (API 31) `MANAGE_MEDIA` (optional)
+
+Android 12 introduced the [`MANAGE_MEDIA`][manage_media_docs] special
+permission. When granted, `PhotoManager.editor.deleteWithIds`,
+`moveToTrash`, and favorite operations no longer show the system
+confirmation dialog on each call, which is useful for gallery / media
+management apps that perform bulk operations.
+
+To opt in, declare the permission in your `AndroidManifest.xml`:
+
+```xml
+<manifest>
+    <uses-permission android:name="android.permission.MANAGE_MEDIA" />
+</manifest>
+```
+
+The user must additionally toggle the switch for your app in
+`Settings > Apps > Special app access > Media management`. There is no
+runtime dialog; use the APIs below to check the state and route the user
+to the settings page:
+
+```dart
+if (!await PhotoManager.canManageMedia()) {
+  await PhotoManager.requestManageMedia();
+  // Re-check canManageMedia() after the user returns from Settings.
+}
+```
+
+Both methods return `false` on iOS/macOS/OpenHarmony and on Android
+versions below 12. `READ_MEDIA_*` and `ACCESS_MEDIA_LOCATION` remain
+prerequisites — `MANAGE_MEDIA` only suppresses the confirmation dialog.
+
+[manage_media_docs]: https://developer.android.com/reference/android/provider/MediaStore#canManageMedia(android.content.Context)
 
 ### iOS extra configs
 
@@ -1000,6 +1058,7 @@ Use it with extra caution.**
 
 ```dart
 // Deleted IDs will returned, if it fails, the result will be an empty list.
+// IDs of assets that do not exist are ignored.
 final List<String> result = await PhotoManager.editor.deleteWithIds(
   <String>[entity.id],
 );
@@ -1129,6 +1188,48 @@ Smart albums can't be deleted.
 
 ```dart
 PhotoManager.editor.darwin.deletePath();
+```
+
+##### Darwin-only reads (`AssetEntity.darwin` / `AssetPathEntity.darwin`)
+
+PhotoKit-specific reads are grouped under a `.darwin` accessor so the shared
+entity classes stay lean. Accessing `.darwin` on a non-Darwin platform throws
+an `OSError`, so guard with `Platform` (or only call it on iOS/macOS).
+
+```dart
+// Cloud identifiers are stable across devices sharing the same iCloud Photo
+// Library (iOS 15+/macOS 12+), unlike the per-device `AssetEntity.id`.
+final String? cloudId = await entity.darwin.cloudIdentifier;
+
+// Prefer the batch call when resolving many assets; it's far more efficient
+// than reading the getter in a loop. Returns a map keyed by localIdentifier.
+final Map<String, String?> cloudIds =
+    await PhotoManager.plugin.getCloudIdentifiers(<String>[entity.id, ...]);
+
+// Whether the asset has edits, plus the unedited base file.
+if (await entity.darwin.hasAdjustments) {
+  final File? base = await entity.darwin.baseFile();
+}
+
+// Parent folders containing an album/folder, for breadcrumb navigation.
+final List<AssetPathEntity> parents = await path.darwin.getParentPathList();
+```
+
+##### Update an asset's creation date
+
+Modify the creation date of an existing asset. Returns the updated
+`AssetEntity` on success, or throws a `StateError` on failure.
+
+- iOS/macOS: updates `PHAsset.creationDate`.
+- Android Q (API 29)+: updates the MediaStore `DATE_TAKEN` field
+  (unsupported on API 28 and below).
+
+```dart
+final AssetEntity updated =
+    await PhotoManager.editor.darwin.updateCreationDate( // or .android
+  entity: asset,
+  creationDate: DateTime(2023, 1, 15, 10, 30),
+);
 ```
 
 #### Features for OpenHarmony

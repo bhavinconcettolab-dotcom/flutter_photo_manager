@@ -110,9 +110,9 @@ class ConvertUtils {
     String? title,
   }) {
     final rawLat = data['lat'];
-    final lat = rawLat is num && rawLat != 0 ? rawLat.toDouble() : null;
+    final lat = rawLat is num ? rawLat.toDouble() : null;
     final rawLng = data['lng'];
-    final lng = rawLng is num && rawLng != 0 ? rawLng.toDouble() : null;
+    final lng = rawLng is num ? rawLng.toDouble() : null;
 
     final AssetEntity result = AssetEntity(
       id: data['id'] as String,
@@ -122,6 +122,9 @@ class ConvertUtils {
       duration: data['duration'] as int? ?? 0,
       orientation: data['orientation'] as int? ?? 0,
       isFavorite: data[CustomColumns.base.isFavorite] as bool? ?? false,
+      isTrashed: CustomColumns.base is AndroidCustomColumns
+          ? data[CustomColumns.android.isTrashed] as bool? ?? false
+          : false,
       title: data['title'] as String? ?? title,
       subtype: data['subtype'] as int? ?? 0,
       createDateSecond: data['createDt'] as int?,

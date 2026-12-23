@@ -5,9 +5,11 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
+import android.database.MatrixCursor
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.MediaStore.MediaColumns.BUCKET_DISPLAY_NAME
@@ -20,9 +22,11 @@ import android.provider.MediaStore.MediaColumns.DISPLAY_NAME
 import android.provider.MediaStore.MediaColumns.DURATION
 import android.provider.MediaStore.MediaColumns.HEIGHT
 import android.provider.MediaStore.MediaColumns.IS_FAVORITE
+import android.provider.MediaStore.MediaColumns.IS_TRASHED
 import android.provider.MediaStore.MediaColumns.MIME_TYPE
 import android.provider.MediaStore.MediaColumns.ORIENTATION
 import android.provider.MediaStore.MediaColumns.RELATIVE_PATH
+import android.provider.MediaStore.MediaColumns.SIZE
 import android.provider.MediaStore.MediaColumns.TITLE
 import android.provider.MediaStore.MediaColumns.WIDTH
 import android.provider.MediaStore.MediaColumns._ID
@@ -64,6 +68,7 @@ interface IDBUtils {
         ).apply {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) add(DATE_TAKEN) // 拍摄时间
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) add(IS_FAVORITE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) add(IS_TRASHED)
         }
 
         val storeVideoKeys = mutableListOf(
@@ -83,6 +88,7 @@ interface IDBUtils {
         ).apply {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) add(DATE_TAKEN) // 拍摄时间
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) add(IS_FAVORITE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) add(IS_TRASHED)
         }
 
         val typeKeys = arrayOf(
@@ -95,6 +101,20 @@ interface IDBUtils {
         val allUri: Uri
             get() = MediaStore.Files.getContentUri(VOLUME_EXTERNAL)
 
+        // MediaProvider throws IllegalArgumentException with the hard-coded
+        // English message `"Volume " + volumeName + " not found"` on devices
+        // where the primary shared-storage volume is transiently unavailable
+        // (Direct Boot, secondary user / work profile without primary storage
+        // mounted, some OEM storage quirks, OTA mount race). The volume name is
+        // any valid identifier, so match on the fixed prefix + suffix so future
+        // MediaProvider volume aliases still route through the graceful path.
+        // Callers should only downgrade this specific case; other
+        // IllegalArgumentException causes (bad projection, unauthorized column,
+        // malformed CustomFilter selection) must still surface.
+        fun isVolumeNotFound(e: IllegalArgumentException): Boolean {
+            val msg = e.message ?: return false
+            return msg.startsWith("Volume ") && msg.endsWith(" not found")
+        }
     }
 
     fun keys(): Array<String>
@@ -130,6 +150,21 @@ interface IDBUtils {
     ): List<AssetEntity>
 
     fun getAssetEntity(context: Context, id: String, checkIfExists: Boolean = true): AssetEntity?
+
+    fun getFileSize(context: Context, id: String): Long {
+        context.contentResolver.logQuery(
+            allUri,
+            arrayOf(SIZE),
+            idSelection,
+            arrayOf(id),
+            null
+        ).use {
+            if (it.moveToNext()) {
+                return it.getLong(SIZE)
+            }
+        }
+        return 0
+    }
 
     fun getAssetPathEntityFromId(
         context: Context,
@@ -226,35 +261,23 @@ interface IDBUtils {
     ): AssetEntity {
         filePath.checkDirs()
         val file = File(filePath)
-        var inputStream = FileInputStream(file)
-        fun refreshStream() {
-            inputStream = FileInputStream(file)
-        }
-
         val typeFromStream: String = URLConnection.guessContentTypeFromName(title)
             ?: URLConnection.guessContentTypeFromName(filePath)
-            ?: inputStream.let {
-                val type = URLConnection.guessContentTypeFromStream(inputStream)
-                refreshStream()
-                type
-            }
+            ?: FileInputStream(file).use { URLConnection.guessContentTypeFromStream(it) }
             ?: "image/*"
 
-        val exif = ExifInterface(inputStream)
-        val (width, height) = Pair(
-            exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0),
-            exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
-        )
-        val (rotationDegrees, latLong) = Pair(
-            orientation ?: if (isAboveAndroidQ) exif.rotationDegrees else 0,
-            if (isAboveAndroidQ) {
-                if (latitude != null && longitude != null) {
-                    doubleArrayOf(latitude, longitude)
-                } else null
-            } else exif.latLong
-        )
-        refreshStream()
-
+        var width = 0
+        var height = 0
+        var rotationDegrees = 0
+        var latLong: DoubleArray? = null
+        FileInputStream(file).use { stream ->
+            val exif = ExifInterface(stream)
+            width = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
+            height = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+            val (rot, ll) = rotationAndLatLong(orientation, latitude, longitude, exif)
+            rotationDegrees = rot
+            latLong = ll
+        }
         val shouldKeepPath = if (!isAboveAndroidQ) {
             val dir = Environment.getExternalStorageDirectory()
             file.absolutePath.startsWith(dir.path)
@@ -290,6 +313,11 @@ interface IDBUtils {
             }
         }
 
+        // Open the copy stream only when the MediaStore needs the bytes; when
+        // shouldKeepPath is set the row references the existing file, so there
+        // is nothing to copy and no FD to hold open. See #1438.
+        val inputStream = if (shouldKeepPath) null else FileInputStream(file)
+
         return insertUri(
             context,
             inputStream,
@@ -312,34 +340,16 @@ interface IDBUtils {
     ): AssetEntity {
         filePath.checkDirs()
         val file = File(filePath)
-        var inputStream = FileInputStream(file)
-        fun refreshStream() {
-            inputStream = FileInputStream(file)
-        }
-
         val typeFromStream = URLConnection.guessContentTypeFromName(title)
             ?: URLConnection.guessContentTypeFromName(filePath)
-            ?: inputStream.let {
-                val type = URLConnection.guessContentTypeFromStream(inputStream)
-                refreshStream()
-                type
-            }
+            ?: FileInputStream(file).use { URLConnection.guessContentTypeFromStream(it) }
             ?: "video/*"
 
         val info = VideoUtils.getPropertiesUseMediaPlayer(filePath)
 
-        val (rotationDegrees, latLong) = ExifInterface(inputStream).let { exif ->
-            Pair(
-                orientation ?: if (isAboveAndroidQ) exif.rotationDegrees else 0,
-                if (isAboveAndroidQ) {
-                    if (latitude != null && longitude != null) {
-                        doubleArrayOf(latitude, longitude)
-                    } else null
-                } else exif.latLong
-            )
+        val (rotationDegrees, latLong) = FileInputStream(file).use { stream ->
+            rotationAndLatLong(orientation, latitude, longitude, ExifInterface(stream))
         }
-        refreshStream()
-
         val shouldKeepPath = if (!isAboveAndroidQ) {
             val dir = Environment.getExternalStorageDirectory()
             file.absolutePath.startsWith(dir.path)
@@ -388,6 +398,11 @@ interface IDBUtils {
             }
         }
 
+        // Open the copy stream only when the MediaStore needs the bytes; when
+        // shouldKeepPath is set the row references the existing file, so there
+        // is nothing to copy and no FD to hold open. See #1438.
+        val inputStream = if (shouldKeepPath) null else FileInputStream(file)
+
         return insertUri(
             context,
             inputStream,
@@ -397,20 +412,52 @@ interface IDBUtils {
         )
     }
 
+    private fun rotationAndLatLong(
+        orientation: Int?,
+        latitude: Double?,
+        longitude: Double?,
+        exif: ExifInterface
+    ): Pair<Int, DoubleArray?> {
+        val rotation = orientation ?: if (isAboveAndroidQ) exif.rotationDegrees else 0
+        val latLong = if (isAboveAndroidQ) {
+            if (latitude != null && longitude != null) doubleArrayOf(latitude, longitude) else null
+        } else exif.latLong
+        return Pair(rotation, latLong)
+    }
+
     private fun insertUri(
         context: Context,
-        inputStream: InputStream,
+        inputStream: InputStream?,
         contentUri: Uri,
         values: ContentValues,
         shouldKeepPath: Boolean = false,
     ): AssetEntity {
         val cr = context.contentResolver
+        if (isAboveAndroidQ && !shouldKeepPath) {
+            // Mark the row pending so other apps/scanners don't see a
+            // half-written item; clear it only once the write succeeds.
+            values.put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
         val uri = cr.insert(contentUri, values) ?: throwMsg("Cannot insert new asset.")
         val id = ContentUris.parseId(uri)
-        if (!shouldKeepPath) {
-            val outputStream = cr.openOutputStream(uri)
-                ?: throwMsg("Cannot open the output stream for $uri.")
-            outputStream.use { os -> inputStream.use { it.copyTo(os) } }
+        try {
+            if (!shouldKeepPath && inputStream != null) {
+                val outputStream = cr.openOutputStream(uri)
+                    ?: throwMsg("Cannot open the output stream for $uri.")
+                outputStream.use { os -> inputStream.use { it.copyTo(os) } }
+            }
+            if (isAboveAndroidQ && !shouldKeepPath) {
+                val published = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                cr.update(uri, published, null, null)
+            }
+        } catch (e: Exception) {
+            // Delete the inserted row so a failed/aborted save never leaves a
+            // visible incomplete item behind. Best-effort: never let a cleanup
+            // failure mask the original error. See #1434.
+            runCatching { cr.delete(uri, null, null) }
+            throw e
         }
         cr.notifyChange(uri, null)
         return getAssetEntity(context, id.toString()) ?: throwIdNotFound(id)
@@ -535,6 +582,22 @@ interface IDBUtils {
     fun copyToGallery(context: Context, assetId: String, galleryId: String): AssetEntity
 
     fun moveToGallery(context: Context, assetId: String, galleryId: String): AssetEntity
+
+    /**
+     * Update the creation date of the asset.
+     *
+     * On Android the creation date maps to MediaStore's `DATE_TAKEN` column
+     * (in milliseconds); [timestamp] is provided in seconds. Implemented here so
+     * both [DBUtils] and [AndroidQDBUtils] share the same behavior.
+     */
+    fun updateCreationDate(context: Context, assetId: String, timestamp: Long): Boolean {
+        val cr = context.contentResolver
+        val contentValues = ContentValues().apply {
+            put(DATE_TAKEN, timestamp * 1000)
+        }
+        val count = cr.update(allUri, contentValues, idSelection, arrayOf(assetId))
+        return count > 0
+    }
 
     fun getSomeInfo(context: Context, assetId: String): Pair<String, String?>?
 
@@ -720,7 +783,8 @@ interface IDBUtils {
         projection: Array<String>?,
         selection: String?,
         selectionArgs: Array<String>?,
-        sortOrder: String?
+        sortOrder: String?,
+        includeTrashed: Boolean = false
     ): Cursor {
         fun log(logFunc: (log: String) -> Unit, cursor: Cursor?) {
             if (LogUtils.isLog) {
@@ -739,9 +803,34 @@ interface IDBUtils {
         }
 
         try {
-            val cursor = query(uri, projection, selection, selectionArgs, sortOrder)
+            val cursor = if (includeTrashed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val queryArgs = Bundle().apply {
+                    putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                    putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+                    putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, sortOrder)
+                    putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+                }
+                query(uri, projection, queryArgs, null)
+            } else {
+                query(uri, projection, selection, selectionArgs, sortOrder)
+            }
             log(LogUtils::info, cursor)
             return cursor ?: throwMsg("Failed to obtain the cursor.")
+        } catch (e: IllegalArgumentException) {
+            // See IDBUtils.isVolumeNotFound: the specific case where
+            // MediaProvider can't resolve the primary volume is downgraded to
+            // an empty cursor so the gallery renders empty for that moment
+            // instead of surfacing a PlatformException. Every other
+            // IllegalArgumentException (bad projection, malformed CustomFilter
+            // selection, unauthorized column) still propagates.
+            if (IDBUtils.isVolumeNotFound(e)) {
+                log(LogUtils::error, null)
+                LogUtils.error("MediaStore volume unavailable, returning empty cursor", e)
+                return MatrixCursor(projection ?: emptyArray())
+            }
+            log(LogUtils::error, null)
+            LogUtils.error("happen query error", e)
+            throw e
         } catch (e: Exception) {
             log(LogUtils::error, null)
             LogUtils.error("happen query error", e)

@@ -18,6 +18,7 @@ import '../internal/plugin.dart';
 import '../internal/progress_handler.dart';
 import '../utils/convert_utils.dart';
 import 'cancel_token.dart';
+import 'darwin.dart';
 import 'thumbnail.dart';
 import 'types.dart';
 
@@ -194,16 +195,35 @@ class AssetPathEntity {
     );
   }
 
+  /// A Darwin (iOS/macOS) only namespace of PhotoKit reads for this path.
+  ///
+  /// Groups Apple-specific hierarchy reads (e.g. [DarwinAssetPath.getParentPathList])
+  /// so that [AssetPathEntity] itself stays lean. Throws an [OSError] when
+  /// accessed on a non-Darwin platform, so guard with [Platform] if needed.
+  DarwinAssetPath get darwin {
+    if (Platform.isIOS || Platform.isMacOS) {
+      return DarwinAssetPath(this);
+    }
+    throw const OSError(
+      'AssetPathEntity.darwin is only available on iOS or macOS.',
+    );
+  }
+
   /// Entity list with pagination support.
   ///
   /// [page] should starts with and greater than 0.
   /// [size] is item count of current [page].
+  /// [type] overrides the album's own [RequestType] for this call only, so a
+  /// caller can e.g. read only videos out of a `common` album. Defaults to the
+  /// album's [type] when omitted.
   ///
   /// The length of returned assets might be less than requested.
-  /// Not existing assets will be excluded from the result.
+  /// Not existing assets will be excluded from the result, unless
+  /// [PMFilter.checkIfExists] of [filterOption] is `false` (Android only).
   Future<List<AssetEntity>> getAssetListPaged({
     required int page,
     required int size,
+    RequestType? type,
   }) {
     assert(albumType == 1, 'Only album can request for assets.');
     assert(size > 0, 'Page size must be greater than 0.');
@@ -211,7 +231,7 @@ class AssetPathEntity {
       id,
       page: page,
       size: size,
-      type: type,
+      type: type ?? this.type,
       optionGroup: filterOption,
     );
   }
@@ -221,12 +241,17 @@ class AssetPathEntity {
   /// The [start] and [end] are similar to [String.substring], but it'll return
   /// the maximum assets if the total count of assets is fewer than the range,
   /// instead of throwing a [RangeError] like [String.substring].
+  /// [type] overrides the album's own [RequestType] for this call only, so a
+  /// caller can e.g. read only videos out of a `common` album. Defaults to the
+  /// album's [type] when omitted.
   ///
   /// The length of returned assets might be less than requested.
-  /// Not existing assets will be excluded from the result.
+  /// Not existing assets will be excluded from the result, unless
+  /// [PMFilter.checkIfExists] of [filterOption] is `false` (Android only).
   Future<List<AssetEntity>> getAssetListRange({
     required int start,
     required int end,
+    RequestType? type,
   }) async {
     assert(albumType == 1, 'Only album can request for assets.');
     assert(start >= 0, 'The start must be greater than 0.');
@@ -238,7 +263,7 @@ class AssetPathEntity {
     }
     return plugin.getAssetListRange(
       id,
-      type: type,
+      type: type ?? this.type,
       start: start,
       end: end,
       optionGroup: filterOption,
@@ -368,6 +393,7 @@ class AssetEntity {
     this.duration = 0,
     this.orientation = 0,
     this.isFavorite = false,
+    this.isTrashed = false,
     this.title,
     this.createDateSecond,
     this.modifiedDateSecond,
@@ -451,8 +477,8 @@ class AssetEntity {
   /// The type value of the [type].
   final int typeInt;
 
-  /// The duration of the asset, but in different units.
-  ///  * [AssetType.audio] is in **milliseconds**.
+  /// The duration of the asset in seconds for audio and video assets.
+  ///  * [AssetType.audio] is in **seconds**.
   ///  * [AssetType.video] is in **seconds**.
   ///  * [AssetType.image] and [AssetType.other] are Always 0.
   ///
@@ -522,6 +548,21 @@ class AssetEntity {
   ///  * https://developer.android.com/reference/android/provider/MediaStore.Images.ImageColumns#LATITUDE
   ///  * https://developer.apple.com/documentation/corelocation/cllocation?language=objc#declaration
   double? get longitude => _latLng?.longitude;
+
+  /// A Darwin (iOS/macOS) only namespace of PhotoKit reads for this asset.
+  ///
+  /// Groups Apple-specific reads such as [DarwinAsset.cloudIdentifier],
+  /// [DarwinAsset.hasAdjustments] and [DarwinAsset.getBaseFile], so that
+  /// [AssetEntity] itself stays lean. Throws an [OSError] when accessed on a
+  /// non-Darwin platform, so guard with [Platform] if needed.
+  DarwinAsset get darwin {
+    if (Platform.isIOS || Platform.isMacOS) {
+      return DarwinAsset(this);
+    }
+    throw const OSError(
+      'AssetEntity.darwin is only available on iOS or macOS.',
+    );
+  }
 
   /// Whether this asset is locally available.
   ///  * Android: Always true.
@@ -729,11 +770,14 @@ class AssetEntity {
   /// This getter will return [Duration.zero] if the asset if not video.
   ///
   /// See also:
-  ///  * [duration] which is the duration of the asset, but in different units.
+  ///  * [duration] which stores the duration in seconds.
   Duration get videoDuration => Duration(seconds: duration);
 
   /// The [Size] for the asset.
   Size get size => Size(width.toDouble(), height.toDouble());
+
+  /// The file size of the asset in bytes.
+  Future<int> get fileSize => plugin.getFileSize(this);
 
   /// The create time in unix timestamp of the asset.
   final int? createDateSecond;
@@ -879,6 +923,13 @@ class AssetEntity {
   ///  * [AndroidEditor.favoriteAsset] to update the favorite status.
   final bool isFavorite;
 
+  /// Whether the asset is in the device trash.
+  ///  * Android 11 and above: `MediaStore.MediaColumns.IS_TRASHED`.
+  ///  * Android 10 and below: Always false.
+  ///  * iOS/macOS: Always false.
+  ///  * OpenHarmony: Always false.
+  final bool isTrashed;
+
   /// The relative path abstraction of the asset.
   ///  * Android 10 and above: `MediaStore.MediaColumns.RELATIVE_PATH`.
   ///  * Android 9 and below: The parent path of `MediaStore.MediaColumns.DATA`.
@@ -914,6 +965,7 @@ class AssetEntity {
     int? duration,
     int? orientation,
     bool? isFavorite,
+    bool? isTrashed,
     String? title,
     int? createDateSecond,
     int? modifiedDateSecond,
@@ -931,6 +983,7 @@ class AssetEntity {
       duration: duration ?? this.duration,
       orientation: orientation ?? this.orientation,
       isFavorite: isFavorite ?? this.isFavorite,
+      isTrashed: isTrashed ?? this.isTrashed,
       title: title ?? this.title,
       createDateSecond: createDateSecond ?? this.createDateSecond,
       modifiedDateSecond: modifiedDateSecond ?? this.modifiedDateSecond,
@@ -943,14 +996,16 @@ class AssetEntity {
   }
 
   @override
-  int get hashCode => id.hashCode ^ isFavorite.hashCode;
+  int get hashCode => id.hashCode ^ isFavorite.hashCode ^ isTrashed.hashCode;
 
   @override
   bool operator ==(Object other) {
     if (other is! AssetEntity) {
       return false;
     }
-    return id == other.id && isFavorite == other.isFavorite;
+    return id == other.id &&
+        isFavorite == other.isFavorite &&
+        isTrashed == other.isTrashed;
   }
 
   @override
@@ -964,13 +1019,10 @@ class LatLng {
   const LatLng({
     required this.latitude,
     required this.longitude,
-  }) : assert(latitude != 0.0 && longitude != 0.0);
+  });
 
   static LatLng? fromValues({double? latitude, double? longitude}) {
-    if (latitude == null ||
-        latitude == 0.0 ||
-        longitude == null ||
-        longitude == 0.0) {
+    if (latitude == null || longitude == null) {
       return null;
     }
     return LatLng(latitude: latitude, longitude: longitude);
@@ -984,7 +1036,7 @@ class LatLng {
 
   @override
   bool operator ==(Object other) {
-    if (other is! AssetEntity) {
+    if (other is! LatLng) {
       return false;
     }
     return latitude == other.latitude && longitude == other.longitude;

@@ -19,6 +19,7 @@ import com.fluttercandies.photo_manager.thumb.ThumbnailUtil
 import com.fluttercandies.photo_manager.util.LogUtils
 import com.fluttercandies.photo_manager.util.ResultHandler
 import java.util.concurrent.Executors
+import java.util.concurrent.ConcurrentHashMap
 
 class PhotoManager(private val context: Context) {
     companion object {
@@ -165,6 +166,10 @@ class PhotoManager(private val context: Context) {
         resultHandler.reply(path)
     }
 
+    fun getFileSize(id: String): Long {
+        return dbUtils.getFileSize(context, id)
+    }
+
     fun saveImage(
         bytes: ByteArray,
         filename: String,
@@ -241,10 +246,10 @@ class PhotoManager(private val context: Context) {
         resultHandler.reply(exists)
     }
 
-    fun getLocation(id: String): Map<String, Double> {
+    fun getLocation(id: String): Map<String, Double?> {
         val latLong = dbUtils.getLatLong(context, id)
         return if (latLong == null) {
-            mapOf("lat" to 0.0, "lng" to 0.0)
+            mapOf("lat" to null, "lng" to null)
         } else {
             mapOf("lat" to latLong[0], "lng" to latLong[1])
         }
@@ -286,6 +291,16 @@ class PhotoManager(private val context: Context) {
         }
     }
 
+    fun updateCreationDate(assetId: String, timestamp: Long, resultHandler: ResultHandler) {
+        try {
+            val result = dbUtils.updateCreationDate(context, assetId, timestamp)
+            resultHandler.reply(result)
+        } catch (e: Exception) {
+            LogUtils.error(e)
+            resultHandler.reply(false)
+        }
+    }
+
     fun removeAllExistsAssets(resultHandler: ResultHandler) {
         val result = dbUtils.removeAllExistsAssets(context)
         resultHandler.reply(result)
@@ -301,26 +316,38 @@ class PhotoManager(private val context: Context) {
         return asset.getUri()
     }
 
-    private val cacheFutures = ArrayList<FutureTarget<Bitmap>>()
+    /** Resolves from the MediaStore row alone, so a row whose file is gone can still be deleted. */
+    fun getUriOrNull(id: String): Uri? =
+        dbUtils.getAssetEntity(context, id, checkIfExists = false)?.getUri()
+
+    private val cacheFutures: MutableSet<FutureTarget<Bitmap>> = ConcurrentHashMap.newKeySet()
 
     fun requestCache(ids: List<String>, option: ThumbLoadOption, resultHandler: ResultHandler) {
         val pathList = dbUtils.getAssetsPath(context, ids)
+        // Schedule only the newly requested targets, not the accumulated history.
+        val newFutures = ArrayList<FutureTarget<Bitmap>>(pathList.size)
         for (s in pathList) {
             val future = ThumbnailUtil.requestCacheThumb(context, s, option)
-            cacheFutures.add(future)
+            if (cacheFutures.add(future)) {
+                newFutures.add(future)
+            }
         }
         resultHandler.reply(1)
-        val needExecuteFutures = cacheFutures.toList()
-        for (cacheFuture in needExecuteFutures) {
+        for (cacheFuture in newFutures) {
             threadPool.execute {
-                if (cacheFuture.isCancelled) {
-                    return@execute
-                }
-
                 try {
                     cacheFuture.get()
                 } catch (e: Exception) {
                     LogUtils.error(e)
+                } finally {
+                    // Clear and drop the target once it completes so its bitmap
+                    // is released deterministically and the set never retains
+                    // finished targets. Safe against a concurrent cancel: the
+                    // clear is idempotent. See #1436.
+                    if (cacheFutures.remove(cacheFuture)) {
+                        runCatching { Glide.with(context).clear(cacheFuture) }
+                            .onFailure { LogUtils.error(it) }
+                    }
                 }
             }
         }
@@ -330,7 +357,8 @@ class PhotoManager(private val context: Context) {
         val needCancelFutures = cacheFutures.toList()
         cacheFutures.clear()
         for (futureTarget in needCancelFutures) {
-            Glide.with(context).clear(futureTarget)
+            runCatching { Glide.with(context).clear(futureTarget) }
+                .onFailure { LogUtils.error(it) }
         }
     }
 

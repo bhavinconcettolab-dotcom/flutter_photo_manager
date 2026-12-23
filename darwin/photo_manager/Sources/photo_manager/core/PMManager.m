@@ -10,10 +10,41 @@
 #import "PMFolderUtils.h"
 #import "PMImageUtil.h"
 #import "PMManager.h"
-#import "PMMD5Utils.h"
+#import "PMHashUtils.h"
 #import "PMPathFilterOption.h"
 #import "PMRequestTypeUtils.h"
 #import "PMResultHandler.h"
+
+#import <AVFoundation/AVFoundation.h>
+#import <ImageIO/ImageIO.h>
+
+static NSString *PMResourceTypeName(PHAssetResourceType type) {
+    // Adjustment-base types have newer availability than the plugin's iOS 9
+    // deployment target, so guard the comparisons behind `@available` before
+    // touching the enum values.
+    if (@available(iOS 13.0, macOS 10.15, *)) {
+        if (type == PHAssetResourceTypeAdjustmentBaseVideo) return @"adjustmentBaseVideo";
+    }
+    if (@available(iOS 10.0, macOS 10.15, *)) {
+        if (type == PHAssetResourceTypeFullSizePairedVideo) return @"fullSizePairedVideo";
+        if (type == PHAssetResourceTypeAdjustmentBasePairedVideo) return @"adjustmentBasePairedVideo";
+    }
+    if (@available(iOS 9.1, macOS 10.15, *)) {
+        if (type == PHAssetResourceTypePairedVideo) return @"pairedVideo";
+    }
+    switch (type) {
+        case PHAssetResourceTypePhoto:                return @"photo";
+        case PHAssetResourceTypeVideo:                return @"video";
+        case PHAssetResourceTypeAudio:                return @"audio";
+        case PHAssetResourceTypeAlternatePhoto:       return @"alternatePhoto";
+        case PHAssetResourceTypeFullSizePhoto:        return @"fullSizePhoto";
+        case PHAssetResourceTypeFullSizeVideo:        return @"fullSizeVideo";
+        case PHAssetResourceTypeAdjustmentData:       return @"adjustmentData";
+        case PHAssetResourceTypeAdjustmentBasePhoto:  return @"adjustmentBasePhoto";
+        default:
+            return [NSString stringWithFormat:@"unknown(%ld)", (long)type];
+    }
+}
 
 @implementation PMManager {
     PMCacheContainer *cacheContainer;
@@ -22,6 +53,9 @@
 
     // dict, key: cancelToken, value: PHImageRequestID
     NSMutableDictionary<NSString *, NSNumber*> *requestIdMap;
+    // Serial queue that serializes all requestIdMap mutations/reads.
+    dispatch_queue_t _requestIdQueue;
+    dispatch_queue_t _imageFileProcessingQueue;
 }
 
 - (instancetype)init {
@@ -29,6 +63,14 @@
     if (self) {
         cacheContainer = [PMCacheContainer new];
         requestIdMap = [NSMutableDictionary new];
+        _requestIdQueue = dispatch_queue_create(
+            "com.fluttercandies.photo_manager.requestIdQueue",
+            DISPATCH_QUEUE_SERIAL
+        );
+        _imageFileProcessingQueue = dispatch_queue_create(
+            "com.fluttercandies.photo_manager.imageFileProcessingQueue",
+            DISPATCH_QUEUE_SERIAL
+        );
     }
     return self;
 }
@@ -45,6 +87,23 @@
     PHFetchOptions *options = [PHFetchOptions new];
     options.fetchLimit = 1;
     return options;
+}
+
+- (PHFetchResult<PHAsset *> *)fetchAssetsWithLocalIdentifiersSafely:(NSArray<NSString *> *)ids
+                                                            options:(PHFetchOptions *)options
+                                                          operation:(NSString *)operation {
+    @try {
+        return [PHAsset fetchAssetsWithLocalIdentifiers:ids options:options];
+    } @catch (NSException *exception) {
+        NSString *log = [NSString stringWithFormat:
+                         @"Failed to fetch assets for %@, ids count = %lu, exception = %@, reason = %@",
+                         operation,
+                         (unsigned long)ids.count,
+                         exception.name ?: @"UnknownException",
+                         exception.reason ?: @"Unknown reason"];
+        [PMLogUtils.sharedInstance info:log];
+        return nil;
+    }
 }
 
 - (NSArray<PMAssetPathEntity *> *)getAssetPathList:(int)type hasAll:(BOOL)hasAll onlyAll:(BOOL)onlyAll option:(NSObject <PMBaseFilter> *)option pathFilterOption:(PMPathFilterOption *)pathFilterOption {
@@ -174,7 +233,9 @@
 }
 
 - (BOOL)existsWithId:(NSString *)assetId {
-    PHFetchResult<PHAsset *> *result = [PHAsset fetchAssetsWithLocalIdentifiers:@[assetId] options:[self singleFetchOptions]];
+    PHFetchResult<PHAsset *> *result = [self fetchAssetsWithLocalIdentifiersSafely:@[assetId]
+                                                                           options:[self singleFetchOptions]
+                                                                         operation:@"existsWithId"];
     return result && result.count == 1;
 }
 
@@ -183,7 +244,9 @@
                         isOrigin:(BOOL)isOrigin
                          subtype:(int)subtype
                         fileType:(AVFileType)fileType {
-    PHFetchResult<PHAsset *> *result = [PHAsset fetchAssetsWithLocalIdentifiers:@[assetId] options:[self singleFetchOptions]];
+    PHFetchResult<PHAsset *> *result = [self fetchAssetsWithLocalIdentifiersSafely:@[assetId]
+                                                                           options:[self singleFetchOptions]
+                                                                         operation:@"entityIsLocallyAvailable"];
     if (!result) {
         return NO;
     }
@@ -406,12 +469,17 @@
                                                createDt:createDt
                                                   width:asset.pixelWidth
                                                  height:asset.pixelHeight
-                                               duration:(long) asset.duration
-                                                   type:type];
+                                                duration:[PMConvertUtils roundDurationSeconds:asset.duration]
+                                                    type:type];
     entity.phAsset = asset;
     entity.modifiedDt = modifiedTimeStamp;
-    entity.lat = asset.location.coordinate.latitude;
-    entity.lng = asset.location.coordinate.longitude;
+    if (asset.location != nil) {
+        entity.lat = @(asset.location.coordinate.latitude);
+        entity.lng = @(asset.location.coordinate.longitude);
+    } else {
+        entity.lat = nil;
+        entity.lng = nil;
+    }
     entity.title = needTitle ? [asset title] : @"";
     entity.favorite = asset.isFavorite;
     entity.subtype = asset.mediaSubtypes;
@@ -431,7 +499,9 @@
             return entity;
         }
     }
-    PHFetchResult *fetchResult = [PHAsset fetchAssetsWithLocalIdentifiers:@[assetId] options:[self singleFetchOptions]];
+    PHFetchResult *fetchResult = [self fetchAssetsWithLocalIdentifiersSafely:@[assetId]
+                                                                     options:[self singleFetchOptions]
+                                                                   operation:@"getAssetEntity"];
     PHAsset *asset = [self getFirstObjFromFetchResult:fetchResult];
     if (!asset) {
         return nil;
@@ -584,22 +654,33 @@
             progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler
                  withScheme:(BOOL)withScheme
                    fileType:(AVFileType)fileType {
-    PHAssetResource *resource = [asset getLivePhotosResource];
-    if (!resource) {
+    NSArray<PHAssetResource *> *candidates = [asset candidateResourcesForFetch:YES livePhoto:YES];
+    if (candidates.count == 0) {
         [handler replyError:[NSString stringWithFormat:@"Asset %@ does not have a Live-Photo resource.", asset.localIdentifier]];
         return;
     }
-    
-    [self fetchVideoResourceToFile:asset
-                          resource:resource
-                   progressHandler:progressHandler
-                        withScheme:withScheme
-                          isOrigin:YES
-                          fileType:fileType
-                             block:^(NSString *path, NSObject *error) {
+    NSString *cached = [self cachedPathForAsset:asset
+                                     candidates:candidates
+                                       isOrigin:YES
+                                       fileType:fileType
+                            includeFallbackPath:NO];
+    if (cached) {
+        [self notifySuccess:progressHandler];
+        [handler reply:withScheme ? [NSURL fileURLWithPath:cached].absoluteString : cached];
+        return;
+    }
+    [self notifyProgress:progressHandler progress:0 state:PMProgressStatePrepare];
+    [self fetchVideoFileWithCandidates:candidates
+                                 asset:asset
+                       progressHandler:progressHandler
+                            withScheme:withScheme
+                              isOrigin:YES
+                              fileType:fileType
+                                 block:^(NSString *path, NSObject *error) {
         if (path) {
             [handler reply:path];
         } else {
+            [self notifyProgress:progressHandler progress:0 state:PMProgressStateFailed];
             [handler replyError:error];
         }
     }];
@@ -609,23 +690,191 @@
                      handler:(PMResultHandler *)handler
              progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler
                     fileType:(AVFileType)fileType {
-    PHAssetResource *resource = [asset getCurrentResource];
-    if (!resource) {
+    NSArray<PHAssetResource *> *candidates = [asset candidateResourcesForFetch:YES livePhoto:NO];
+    if (candidates.count == 0) {
         [handler replyError:[NSString stringWithFormat:@"Asset %@ does not have available resources.", asset.localIdentifier]];
         return;
     }
+    NSString *cached = [self cachedPathForAsset:asset
+                                     candidates:candidates
+                                       isOrigin:YES
+                                       fileType:fileType
+                            includeFallbackPath:YES];
+    if (cached) {
+        [self notifySuccess:progressHandler];
+        [handler reply:cached];
+        return;
+    }
+    [self notifyProgress:progressHandler progress:0 state:PMProgressStatePrepare];
+    __weak typeof(self) weakSelf = self;
+    [self fetchVideoFileWithCandidates:candidates
+                                 asset:asset
+                       progressHandler:progressHandler
+                            withScheme:NO
+                              isOrigin:YES
+                              fileType:fileType
+                                 block:^(NSString *path, NSObject *walkerError) {
+        if (path) {
+            [handler reply:path];
+            return;
+        }
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { return; }
+        // Every candidate resource failed (typical iCloud flake). Fall back to
+        // PHImageManager's requestAVAssetForVideo pipeline which frequently
+        // succeeds when the raw-resource pipeline can't materialize the file.
+        [strongSelf fallbackFetchVideoViaAVAsset:asset
+                                        isOrigin:YES
+                                      withScheme:NO
+                                        fileType:fileType
+                                 progressHandler:progressHandler
+                                           block:^(NSString *fbPath, NSObject *fbError) {
+            if (fbPath) {
+                [handler reply:fbPath];
+                return;
+            }
+            [strongSelf notifyProgress:progressHandler progress:0 state:PMProgressStateFailed];
+            // Prefer the walker's error over the fallback's since it
+            // carries the list of resource types we tried.
+            [handler replyError:walkerError ?: fbError];
+        }];
+    }];
+}
+
+// Returns the first candidate resource whose cache file already exists, or
+// (when `includeFallbackPath` is YES) the AVAsset/image-data fallback cache
+// path if present. Used before walking candidates so that assets that
+// previously succeeded on a non-first candidate don't pay for a fresh
+// PhotoKit round-trip against the first candidate on every subsequent call.
+- (NSString *)cachedPathForAsset:(PHAsset *)asset
+                      candidates:(NSArray<PHAssetResource *> *)candidates
+                        isOrigin:(BOOL)isOrigin
+                        fileType:(AVFileType)fileType
+             includeFallbackPath:(BOOL)includeFallbackPath {
+    NSFileManager *fileManager = NSFileManager.defaultManager;
+    for (PHAssetResource *candidate in candidates) {
+        NSString *path = [self makeAssetOutputPath:asset
+                                          resource:candidate
+                                          isOrigin:isOrigin
+                                          fileType:fileType
+                                           manager:fileManager];
+        if ([fileManager fileExistsAtPath:path]) {
+            [[PMLogUtils sharedInstance] info:[NSString stringWithFormat:@"read cache from %@", path]];
+            return path;
+        }
+    }
+    if (includeFallbackPath) {
+        NSString *fallbackPath = [self makeAssetOutputPath:asset
+                                                  resource:nil
+                                                  isOrigin:isOrigin
+                                                  fileType:fileType
+                                                   manager:fileManager];
+        if ([fileManager fileExistsAtPath:fallbackPath]) {
+            [[PMLogUtils sharedInstance] info:[NSString stringWithFormat:@"read cache from %@", fallbackPath]];
+            return fallbackPath;
+        }
+    }
+    return nil;
+}
+
+// Compose the terminal error surfaced after every candidate resource fails.
+// Preserves the last underlying NSError's domain/code (so callers keep seeing
+// `PHPhotosErrorDomain (-1)` in their existing log matchers) while attaching
+// the list of resource types we tried into the failure-reason field. That
+// list is what surfaces as `PlatformException.details` on the Flutter side.
+- (NSObject *)composeFetchError:(NSObject *)lastError
+                          asset:(PHAsset *)asset
+                      attempted:(NSArray<NSString *> *)attempted {
+    NSString *attemptList = attempted.count > 0 ? [attempted componentsJoinedByString:@", "] : @"(none)";
+    NSString *description = [NSString stringWithFormat:
+                             @"Failed to export asset %@ after trying resources: [%@]",
+                             asset.localIdentifier, attemptList];
+    if ([lastError isKindOfClass:[NSError class]]) {
+        NSError *err = (NSError *)lastError;
+        NSMutableDictionary *userInfo = err.userInfo
+            ? [NSMutableDictionary dictionaryWithDictionary:err.userInfo]
+            : [NSMutableDictionary dictionary];
+        if (!userInfo[NSLocalizedDescriptionKey]) {
+            userInfo[NSLocalizedDescriptionKey] = description;
+        }
+        userInfo[NSLocalizedFailureReasonErrorKey] = description;
+        return [NSError errorWithDomain:err.domain code:err.code userInfo:userInfo];
+    }
+    // Non-NSError underlying values (strings/exceptions from helper blocks)
+    // or the no-error path (empty candidate list): always return an NSError
+    // carrying the attempted-resource list, and stash the original value in
+    // userInfo so Xcode logs can still surface whatever the helper produced.
+    NSMutableDictionary *userInfo = [NSMutableDictionary dictionary];
+    userInfo[NSLocalizedDescriptionKey] = description;
+    userInfo[NSLocalizedFailureReasonErrorKey] = description;
+    if (lastError) {
+        userInfo[@"underlyingValue"] = [lastError description] ?: @"<non-NSError value>";
+    }
+    return [NSError errorWithDomain:@"PMPhotoManager" code:-1 userInfo:userInfo];
+}
+
+- (void)fetchVideoFileWithCandidates:(NSArray<PHAssetResource *> *)candidates
+                               asset:(PHAsset *)asset
+                     progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler
+                          withScheme:(BOOL)withScheme
+                            isOrigin:(BOOL)isOrigin
+                            fileType:(AVFileType)fileType
+                               block:(void (^)(NSString *path, NSObject *error))block {
+    [self fetchVideoFileFromCandidates:candidates
+                               atIndex:0
+                             attempted:[NSMutableArray arrayWithCapacity:candidates.count]
+                             lastError:nil
+                                 asset:asset
+                       progressHandler:progressHandler
+                            withScheme:withScheme
+                              isOrigin:isOrigin
+                              fileType:fileType
+                                 block:block];
+}
+
+- (void)fetchVideoFileFromCandidates:(NSArray<PHAssetResource *> *)candidates
+                             atIndex:(NSUInteger)index
+                           attempted:(NSMutableArray<NSString *> *)attempted
+                           lastError:(NSObject *)lastError
+                               asset:(PHAsset *)asset
+                     progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler
+                          withScheme:(BOOL)withScheme
+                            isOrigin:(BOOL)isOrigin
+                            fileType:(AVFileType)fileType
+                               block:(void (^)(NSString *path, NSObject *error))block {
+    if (index >= candidates.count) {
+        block(nil, [self composeFetchError:lastError asset:asset attempted:attempted]);
+        return;
+    }
+    PHAssetResource *resource = candidates[index];
+    [attempted addObject:PMResourceTypeName(resource.type)];
+    __weak typeof(self) weakSelf = self;
     [self fetchVideoResourceToFile:asset
                           resource:resource
                    progressHandler:progressHandler
-                        withScheme:NO
-                          isOrigin:YES
+                        withScheme:withScheme
+                          isOrigin:isOrigin
                           fileType:fileType
                              block:^(NSString *path, NSObject *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { return; }
         if (path) {
-            [handler reply:path];
-        } else {
-            [handler replyError:error];
+            block(path, nil);
+            return;
         }
+        [[PMLogUtils sharedInstance]
+         info:[NSString stringWithFormat:@"Resource %@ failed for asset %@, trying next candidate. Error: %@",
+               PMResourceTypeName(resource.type), asset.localIdentifier, error]];
+        [strongSelf fetchVideoFileFromCandidates:candidates
+                                         atIndex:index + 1
+                                       attempted:attempted
+                                       lastError:error
+                                           asset:asset
+                                 progressHandler:progressHandler
+                                      withScheme:withScheme
+                                        isOrigin:isOrigin
+                                        fileType:fileType
+                                           block:block];
     }];
 }
 
@@ -646,6 +895,116 @@
             [handler replyError:error];
         }
     }];
+}
+
+// Fallback video fetch used when `writeDataForAssetResource` fails across every
+// candidate resource. Goes through PHImageManager's requestAVAssetForVideo,
+// which uses a different iCloud pipeline internally and often succeeds on
+// assets the resource-level API refuses. Not usable for Live Photo paired
+// videos (asset.mediaType is image), so only wire this into the plain-video
+// entry point.
+- (void)fallbackFetchVideoViaAVAsset:(PHAsset *)asset
+                            isOrigin:(BOOL)isOrigin
+                          withScheme:(BOOL)withScheme
+                            fileType:(AVFileType)fileType
+                     progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler
+                               block:(void (^)(NSString *path, NSObject *error))block {
+    if (!asset.isVideo) {
+        // Live Photo (isImage=YES) and other non-video assets can't use this
+        // API; refuse to run rather than get an opaque PhotoKit rejection.
+        block(nil, [NSError errorWithDomain:@"PMPhotoManager" code:-1 userInfo:@{
+            NSLocalizedDescriptionKey: @"AVAsset fallback only applies to video assets."
+        }]);
+        return;
+    }
+
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSString *path = [self makeAssetOutputPath:asset resource:nil isOrigin:isOrigin fileType:fileType manager:manager];
+    if ([manager fileExistsAtPath:path]) {
+        [[PMLogUtils sharedInstance] info:[NSString stringWithFormat:@"read cache from %@", path]];
+        [self notifySuccess:progressHandler];
+        block(withScheme ? [NSURL fileURLWithPath:path].absoluteString : path, nil);
+        return;
+    }
+
+    PHVideoRequestOptions *options = [PHVideoRequestOptions new];
+    [options setDeliveryMode:PHVideoRequestOptionsDeliveryModeHighQualityFormat];
+    [options setNetworkAccessAllowed:YES];
+    // Match the walker's rendered-first preference: if the caller asked for
+    // the current version, the walker prefers the rendered/`fullSize`
+    // resource, and this fallback should hit the same conceptual bytes.
+    // `PHVideoRequestOptionsVersionCurrent` returns the edited AVComposition
+    // for adjusted assets and the original file for unedited ones, so we
+    // use it unconditionally. `isOrigin` is kept in the signature for
+    // future opt-in ordering control but does not switch versions today.
+    [options setVersion:PHVideoRequestOptionsVersionCurrent];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { return; }
+        [strongSelf.cachingManager
+         requestAVAssetForVideo:asset
+         options:options
+         resultHandler:^(AVAsset *_Nullable avAsset,
+                         AVAudioMix *_Nullable audioMix,
+                         NSDictionary *_Nullable info) {
+            __strong typeof(weakSelf) innerSelf = weakSelf;
+            if (!innerSelf) { return; }
+            NSObject *error = info[PHImageErrorKey];
+            if (error) {
+                block(nil, error);
+                return;
+            }
+            if (![PMManager isDownloadFinish:info]) {
+                return;
+            }
+            if ([avAsset isKindOfClass:[AVURLAsset class]]) {
+                AVURLAsset *urlAsset = (AVURLAsset *)avAsset;
+                NSURL *videoURL = urlAsset.URL;
+                NSURL *destination = [NSURL fileURLWithPath:path];
+                if ([videoURL.path isEqualToString:destination.path]) {
+                    [innerSelf notifySuccess:progressHandler];
+                    block(withScheme ? videoURL.absoluteString : videoURL.path, nil);
+                    return;
+                }
+                // Copy into a temporary file first, then atomically move it
+                // into the cache path. This avoids both the
+                // NSFileWriteFileExistsError that `copyItemAtURL:toURL:`
+                // raises on a pre-existing destination and the risk of
+                // serving a stub left by a prior aborted fetch. See #1432.
+                NSString *tempPath = [path stringByAppendingPathExtension:@"pmcache"];
+                NSURL *tempUrl = [NSURL fileURLWithPath:tempPath];
+                [manager removeItemAtPath:tempPath error:nil];
+                NSError *copyError;
+                if (![manager copyItemAtURL:videoURL toURL:tempUrl error:&copyError]) {
+                    [manager removeItemAtPath:tempPath error:nil];
+                    block(nil, copyError);
+                    return;
+                }
+                NSError *moveError;
+                if (![PMFileHelper moveItemAtPath:tempPath toPath:path error:&moveError]) {
+                    block(nil, moveError);
+                    return;
+                }
+                [innerSelf notifySuccess:progressHandler];
+                block(withScheme ? destination.absoluteString : path, nil);
+                return;
+            }
+            // AVComposition (adjusted asset) — export session handles it.
+            // Note: `exportAVAssetToFile` already applies the withScheme
+            // wrap when writing back, so we return its `exportedPath`
+            // verbatim to avoid a `file:///file:///…` double-wrap.
+            [innerSelf exportAVAssetToFile:avAsset
+                              destination:path
+                          progressHandler:progressHandler
+                               withScheme:withScheme
+                                 fileType:fileType
+                                    block:^(NSString *exportedPath, NSObject *exportError) {
+                block(exportedPath, exportedPath ? nil : exportError);
+            }];
+        }];
+    });
 }
 
 - (void)fetchVideoResourceToFile:(PHAsset *)asset
@@ -710,7 +1069,8 @@
     [options setNetworkAccessAllowed:YES];
     
     __block double lastProgress = 0.0;
-    [self notifyProgress:progressHandler progress:0 state:PMProgressStatePrepare];
+    // `Prepare` is emitted once from the caller so multi-candidate walks don't
+    // bounce progress observers back to 0 between attempts.
     __weak typeof(self) weakSelf = self;
     [options setProgressHandler:^(double progress) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -724,9 +1084,14 @@
     }];
     
     PHAssetResourceManager *resourceManager = PHAssetResourceManager.defaultManager;
-    NSURL *fileUrl = [NSURL fileURLWithPath:path];
+    // Write to a temporary file first, then atomically move it into place so a
+    // failed or aborted fetch never leaves a stub at the final cache path.
+    // See #1432.
+    NSString *tempPath = [path stringByAppendingPathExtension:@"pmcache"];
+    NSURL *tempUrl = [NSURL fileURLWithPath:tempPath];
+    [fileManager removeItemAtPath:tempPath error:nil];
     [resourceManager writeDataForAssetResource:resource
-                                        toFile:fileUrl
+                                        toFile:tempUrl
                                        options:options
                              completionHandler:^(NSError *_Nullable error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -734,8 +1099,16 @@
             return;
         }
         if (error) {
-            [strongSelf notifyProgress:progressHandler progress:lastProgress state:PMProgressStateFailed];
+            [fileManager removeItemAtPath:tempPath error:nil];
+            // Don't emit Failed here — the walker may retry with another
+            // candidate and only the terminal outcome should surface as a
+            // failure state to progress observers.
             block(nil, error);
+            return;
+        }
+        NSError *moveError;
+        if (![PMFileHelper moveItemAtPath:tempPath toPath:path error:&moveError]) {
+            block(nil, moveError);
             return;
         }
         if (fileType) {
@@ -781,11 +1154,13 @@
     NSString *path = [self makeAssetOutputPath:asset resource:nil isOrigin:NO fileType:fileType manager:manager];
     if ([manager fileExistsAtPath:path]) {
         [[PMLogUtils sharedInstance] info:[NSString stringWithFormat:@"Read cache from %@", path]];
+        [self notifySuccess:progressHandler];
         if (withScheme) {
             block([NSURL fileURLWithPath:path].absoluteString, nil);
         } else {
             block(path, nil);
         }
+        return;
     }
 
     PHVideoRequestOptions *options = [PHVideoRequestOptions new];
@@ -858,22 +1233,25 @@
                 }
                 NSError *error;
                 NSString *destinationPath = destination.path;
-                if ([manager fileExistsAtPath:destinationPath]) {
-                    [[PMLogUtils sharedInstance] info:[NSString stringWithFormat:@"Reading cache from %@", destinationPath]];
-                    if (withScheme) {
-                        block(destination.absoluteString, nil);
-                    } else {
-                        block(destinationPath, nil);
-                    }
-                    [innerStrongSelf notifySuccess:progressHandler];
-                    return;
-                }
+                // Copy into a temporary file first, then atomically move into
+                // the cache path, so a failed copy never leaves a partial file
+                // that the next request would serve as a valid entry. See #1432.
+                NSString *tempPath = [destinationPath stringByAppendingPathExtension:@"pmcache"];
+                NSURL *tempUrl = [NSURL fileURLWithPath:tempPath];
+                [manager removeItemAtPath:tempPath error:nil];
                 [[PMLogUtils sharedInstance] info:[NSString stringWithFormat:@"Caching the video to %@", destination]];
                 [[NSFileManager defaultManager] copyItemAtURL:videoURL
-                                                        toURL:destination
+                                                        toURL:tempUrl
                                                         error:&error];
                 if (error) {
+                    [manager removeItemAtPath:tempPath error:nil];
                     block(nil, error);
+                    [innerStrongSelf notifyProgress:progressHandler progress:lastProgress state:PMProgressStateFailed];
+                    return;
+                }
+                NSError *moveError;
+                if (![PMFileHelper moveItemAtPath:tempPath toPath:destinationPath error:&moveError]) {
+                    block(nil, moveError);
                     [innerStrongSelf notifyProgress:progressHandler progress:lastProgress state:PMProgressStateFailed];
                     return;
                 }
@@ -976,30 +1354,38 @@
                          isOrigin:(Boolean)isOrigin
                          fileType:(AVFileType)fileType
                           manager:(NSFileManager *)manager {
-    NSString *id = [asset.localIdentifier stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
-    NSString *modifiedDate = [NSString stringWithFormat:@"%f", asset.modificationDate.timeIntervalSince1970];
-    NSString *homePath = NSTemporaryDirectory();
-    NSMutableString *path = [NSMutableString stringWithString:homePath];
     NSString *filename;
     if (resource) {
         filename = resource.originalFilename;
     } else {
         filename = [asset title];
     }
-    filename = [NSString stringWithFormat:@"%@_%@%@_%@",
-                id, modifiedDate, isOrigin ? @"_o" : @"", filename];
+    NSString *fallbackExtension = [filename pathExtension];
+    if (resource && [fallbackExtension isEmpty]) {
+        fallbackExtension = [[asset title] pathExtension];
+    }
+    
+    // Determine the target extension before building the timestamped filename so
+    // that the dot embedded in the %f timestamp format does not cause pathExtension
+    // to return a bogus fractional-seconds value instead of triggering the fallback.
+    NSString *targetExtension = fallbackExtension;
     if (fileType) {
         NSString *newExtension = [PMConvertUtils convertAVFileTypeToExtension:fileType];
         if (newExtension) {
-            NSString *filenameWithoutExtension = [filename stringByDeletingPathExtension];
-            filename = [filenameWithoutExtension stringByAppendingPathExtension:[newExtension stringByReplacingOccurrencesOfString:@"." withString:@""]];
+            targetExtension = [newExtension stringByReplacingOccurrencesOfString:@"." withString:@""];
         }
     }
-    
-    // Convert the extension to lowercased.
-    NSString *extension = [filename pathExtension];
-    filename = [filename stringByDeletingPathExtension];
-    filename = [filename stringByAppendingPathExtension:[extension stringByReplacingOccurrencesOfString:@"." withString:@""]];
+
+    NSString *id = [asset.localIdentifier stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+    NSString *modifiedDate = [NSString stringWithFormat:@"%f", asset.modificationDate.timeIntervalSince1970];
+    // The title (or the resource's original filename) is not under the app's
+    // control, so it is sanitised and bounded before it becomes part of a path.
+    NSString *filenameBase = [PMFileHelper cacheFilenameTitleForTitle:[filename stringByDeletingPathExtension]];
+    filename = [NSString stringWithFormat:@"%@_%@%@_%@",
+                id, modifiedDate, isOrigin ? @"_o" : @"", filenameBase];
+    if (![targetExtension isEmpty]) {
+        filename = [filename stringByAppendingPathExtension:targetExtension];
+    }
     
     NSString *typeDirPath;
     if (resource) {
@@ -1023,6 +1409,9 @@
             typeDirPath = PM_OTHER_CACHE_PATH;
         }
     }
+    
+    NSString *homePath = NSTemporaryDirectory();
+    NSMutableString *path = [NSMutableString stringWithString:homePath];
     NSString *dirPath = [NSString stringWithFormat:@"%@%@", homePath, typeDirPath];
     if (manager == nil) {
         manager = NSFileManager.defaultManager;
@@ -1039,10 +1428,18 @@
     NSError *error;
     [manager createDirectoryAtPath:path withIntermediateDirectories:YES attributes:@{} error:&error];
     [path appendString:@"/"];
-    [path appendString:[PMMD5Utils getMD5FromString:asset.localIdentifier]];
+    [path appendString:[PMHashUtils sha256FromString:asset.localIdentifier]];
     [path appendString:@"_exif"];
     [path appendString:@".jpg"];
-    [manager createFileAtPath:path contents:imageData attributes:@{}];
+    // createFileAtPath:contents: is atomic, but its BOOL return was previously
+    // discarded — on failure the method returned a path to a non-existent file
+    // that the caller replied with unconditionally. Surface the failure
+    // instead. See #1432.
+    if (![manager createFileAtPath:path contents:imageData attributes:@{}]) {
+        [[PMLogUtils sharedInstance] info:[NSString stringWithFormat:
+            @"Failed to write full-size image cache at %@", path]];
+        return nil;
+    }
     return path;
 }
 
@@ -1050,12 +1447,169 @@
     return resource.type == PHAssetResourceTypePhoto || resource.type == PHAssetResourceTypeFullSizePhoto;
 }
 
+// Common raster formats that PHImageManager reliably returns byte-identical
+// via its data pipeline. RAW/exotic formats are excluded — for those we walk
+// the PHAssetResource candidates instead so users still receive the raw
+// underlying resource bytes (e.g. a .dng file) rather than a JPEG rendition.
+- (BOOL)canFetchOriginViaImageManager:(PHAssetResource *)primary {
+    // Only substitute PHImageManager for the unedited primary photo resource.
+    // A `.fullSizePhoto` candidate (present only for edited assets) is the
+    // rendered edit that Photos shows the user; the walker returns those
+    // exact bytes, whereas PHImageManager may re-encode HEIC→JPEG for edits,
+    // silently changing the returned format.
+    if (primary.type != PHAssetResourceTypePhoto) {
+        return NO;
+    }
+    NSString *uti = primary.uniformTypeIdentifier ?: @"";
+    return [uti isEqualToString:@"public.jpeg"]
+        || [uti isEqualToString:@"public.heic"]
+        || [uti isEqualToString:@"public.heif"]
+        || [uti isEqualToString:@"public.heic-sequence"]
+        || [uti isEqualToString:@"public.heif-sequence"]
+        || [uti isEqualToString:@"public.png"];
+}
+
 - (void)fetchOriginImageFile:(PHAsset *)asset resultHandler:(PMResultHandler *)handler progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler {
-    PHAssetResource *imageResource = [asset getCurrentResource];
-    if (!imageResource) {
+    NSArray<PHAssetResource *> *candidates = [asset candidateResourcesForFetch:YES livePhoto:NO];
+    if (candidates.count == 0) {
         [handler replyError:[NSString stringWithFormat:@"Asset %@ does not have available resources.", asset.localIdentifier]];
         return;
     }
+    NSString *cached = [self cachedPathForAsset:asset
+                                     candidates:candidates
+                                       isOrigin:YES
+                                       fileType:nil
+                            includeFallbackPath:YES];
+    if (cached) {
+        [self notifySuccess:progressHandler];
+        [handler reply:cached];
+        return;
+    }
+    [self notifyProgress:progressHandler progress:0 state:PMProgressStatePrepare];
+    PHAssetResource *primary = candidates.firstObject;
+    BOOL viaImageManager = [self canFetchOriginViaImageManager:primary];
+    [[PMLogUtils sharedInstance] info:[NSString stringWithFormat:
+        @"[#1118] fetchOriginImageFile id=%@ primary.type=%d uti=%@ → %@",
+        asset.localIdentifier, (int)primary.type,
+        primary.uniformTypeIdentifier ?: @"(nil)",
+        viaImageManager ? @"PHImageManager first" : @"walker first"]];
+    __weak typeof(self) weakSelf = self;
+    // Prefer PHImageManager.requestImageDataAndOrientation with
+    // deliveryMode=HighQualityFormat first: PHAssetResourceRequestOptions has
+    // no deliveryMode control, so writeDataForAssetResource can deliver the
+    // locally downsampled bytes when the user has "Optimize iPhone Storage"
+    // enabled and iCloud has replaced the local file with a low-quality
+    // proxy (#1118). PHImageManager's HighQualityFormat guarantees the full
+    // iCloud original is materialized when networkAccessAllowed=YES. Fall
+    // back to the PHAssetResource walker if PHImageManager cannot deliver —
+    // that path still covers cases like adjustment-base / RAW alternate
+    // resources that PHImageManager doesn't expose.
+    //
+    // For non-raster / RAW primaries we walk resources first: PHImageManager
+    // would return a JPEG rendition instead of the underlying RAW/DNG bytes.
+    void (^runWalker)(NSObject *seedError) = ^(NSObject *seedError) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { return; }
+        [strongSelf fetchImageFileFromCandidates:candidates
+                                         atIndex:0
+                                       attempted:[NSMutableArray arrayWithCapacity:candidates.count]
+                                       lastError:seedError
+                                           asset:asset
+                                 progressHandler:progressHandler
+                                           block:^(NSString *walkerPath, NSObject *walkerError) {
+            if (walkerPath) {
+                [handler reply:walkerPath];
+                return;
+            }
+            __strong typeof(weakSelf) inner = weakSelf;
+            if (!inner) { return; }
+            if (seedError) {
+                // PHImageManager already ran and failed — walker was the
+                // fallback. Both paths need network to materialise the iCloud
+                // original; if that's why they failed the caller can't get
+                // bytes offline (PhotoKit's data APIs refuse iCloud-only
+                // assets with PHPhotosErrorNetworkAccessRequired even with
+                // networkAccessAllowed=NO). Surface the underlying error so
+                // callers can distinguish "network needed" from other
+                // failures and route to the thumbnail API if appropriate.
+                [inner notifyProgress:progressHandler progress:0 state:PMProgressStateFailed];
+                [handler replyError:walkerError ?: seedError];
+                return;
+            }
+            // Walker ran as the primary path (RAW / exotic UTI) and every
+            // candidate failed. Fall back to PHImageManager for one more
+            // attempt — matches historical behaviour for non-raster assets.
+            [inner fallbackFetchImageDataFor:asset
+                                    isOrigin:YES
+                             progressHandler:progressHandler
+                                       block:^(NSString *fbPath, NSObject *fbError) {
+                if (fbPath) {
+                    [handler reply:fbPath];
+                    return;
+                }
+                [inner notifyProgress:progressHandler progress:0 state:PMProgressStateFailed];
+                [handler replyError:walkerError ?: fbError];
+            }];
+        }];
+    };
+
+    if (!viaImageManager) {
+        runWalker(nil);
+        return;
+    }
+    [self fallbackFetchImageDataFor:asset
+                            isOrigin:YES
+                     progressHandler:progressHandler
+                               block:^(NSString *primaryPath, NSObject *primaryError) {
+        if (primaryPath) {
+            [handler reply:primaryPath];
+            return;
+        }
+        runWalker(primaryError);
+    }];
+}
+
+- (void)fetchImageFileFromCandidates:(NSArray<PHAssetResource *> *)candidates
+                             atIndex:(NSUInteger)index
+                           attempted:(NSMutableArray<NSString *> *)attempted
+                           lastError:(NSObject *)lastError
+                               asset:(PHAsset *)asset
+                     progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler
+                               block:(void (^)(NSString *path, NSObject *error))block {
+    if (index >= candidates.count) {
+        block(nil, [self composeFetchError:lastError asset:asset attempted:attempted]);
+        return;
+    }
+    PHAssetResource *resource = candidates[index];
+    [attempted addObject:PMResourceTypeName(resource.type)];
+    __weak typeof(self) weakSelf = self;
+    [self writeImageResourceToFile:resource
+                             asset:asset
+                   progressHandler:progressHandler
+                             block:^(NSString *path, NSObject *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { return; }
+        if (path) {
+            block(path, nil);
+            return;
+        }
+        [[PMLogUtils sharedInstance]
+         info:[NSString stringWithFormat:@"Resource %@ failed for asset %@, trying next candidate. Error: %@",
+               PMResourceTypeName(resource.type), asset.localIdentifier, error]];
+        [strongSelf fetchImageFileFromCandidates:candidates
+                                         atIndex:index + 1
+                                       attempted:attempted
+                                       lastError:error
+                                           asset:asset
+                                 progressHandler:progressHandler
+                                           block:block];
+    }];
+}
+
+- (void)writeImageResourceToFile:(PHAssetResource *)imageResource
+                           asset:(PHAsset *)asset
+                 progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler
+                           block:(void (^)(NSString *path, NSObject *error))block {
     NSFileManager *fileManager = NSFileManager.defaultManager;
     NSString *path = [self makeAssetOutputPath:asset
                                       resource:imageResource
@@ -1064,15 +1618,16 @@
                                        manager:fileManager];
     if ([fileManager fileExistsAtPath:path]) {
         [[PMLogUtils sharedInstance] info:[NSString stringWithFormat:@"read cache from %@", path]];
-        [handler reply:path];
+        block(path, nil);
         return;
     }
-    
+
     PHAssetResourceRequestOptions *options = [PHAssetResourceRequestOptions new];
     [options setNetworkAccessAllowed:YES];
-    
+
     __block double lastProgress = 0.0;
-    [self notifyProgress:progressHandler progress:0 state:PMProgressStatePrepare];
+    // `Prepare` is emitted once from the caller so multi-candidate walks don't
+    // bounce progress observers back to 0 between attempts.
     __weak typeof(self) weakSelf = self;
     [options setProgressHandler:^(double progress) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -1084,11 +1639,16 @@
             [strongSelf notifyProgress:progressHandler progress:progress state:PMProgressStateLoading];
         }
     }];
-    
+
     PHAssetResourceManager *resourceManager = PHAssetResourceManager.defaultManager;
-    NSURL *fileUrl = [NSURL fileURLWithPath:path];
+    // Write to a temporary file first, then atomically move it into place so a
+    // failed or aborted fetch never leaves a stub at the final cache path
+    // (which fileExistsAtPath would later serve as a valid entry). See #1432.
+    NSString *tempPath = [path stringByAppendingPathExtension:@"pmcache"];
+    NSURL *tempUrl = [NSURL fileURLWithPath:tempPath];
+    [fileManager removeItemAtPath:tempPath error:nil];
     [resourceManager writeDataForAssetResource:imageResource
-                                        toFile:fileUrl
+                                        toFile:tempUrl
                                        options:options
                              completionHandler:^(NSError *_Nullable error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -1096,23 +1656,161 @@
             return;
         }
         if (error) {
-            [strongSelf notifyProgress:progressHandler progress:lastProgress state:PMProgressStateFailed];
-            [handler replyError:error];
-        } else {
-            [handler reply:path];
-            [strongSelf notifySuccess:progressHandler];
+            [fileManager removeItemAtPath:tempPath error:nil];
+            // Walker retries with the next candidate; don't emit Failed here.
+            block(nil, error);
+            return;
+        }
+        NSError *moveError;
+        if (![PMFileHelper moveItemAtPath:tempPath toPath:path error:&moveError]) {
+            block(nil, moveError);
+            return;
+        }
+        long long size = [(NSNumber *)[[NSFileManager.defaultManager attributesOfItemAtPath:path error:nil]
+                          objectForKey:NSFileSize] longLongValue];
+        [[PMLogUtils sharedInstance] info:[NSString stringWithFormat:
+            @"[#1118] writeDataForAssetResource delivered %lld bytes (uti=%@ type=%d) → %@",
+            size, imageResource.uniformTypeIdentifier ?: @"(nil)",
+            (int)imageResource.type, path]];
+        [strongSelf notifySuccess:progressHandler];
+        block(path, nil);
+    }];
+}
+
+// Fetches image bytes via PHImageManager's data pipeline. Used as the
+// primary path for `fetchOriginImageFile` (so we can request
+// HighQualityFormat delivery, which PHAssetResourceRequestOptions does not
+// expose — see #1118), and as the last-resort path for other flows that
+// walk PHAssetResource candidates via `writeDataForAssetResource`. Writes
+// the raw image bytes verbatim, so there is no JPEG recompression.
+- (void)fallbackFetchImageDataFor:(PHAsset *)asset
+                         isOrigin:(BOOL)isOrigin
+                  progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler
+                            block:(void (^)(NSString *path, NSObject *error))block {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSString *path = [self makeAssetOutputPath:asset resource:nil isOrigin:isOrigin fileType:nil manager:manager];
+    if ([manager fileExistsAtPath:path]) {
+        [[PMLogUtils sharedInstance] info:[NSString stringWithFormat:@"read cache from %@", path]];
+        [self notifySuccess:progressHandler];
+        block(path, nil);
+        return;
+    }
+
+    PHImageRequestOptions *options = [PHImageRequestOptions new];
+    [options setDeliveryMode:PHImageRequestOptionsDeliveryModeHighQualityFormat];
+    [options setNetworkAccessAllowed:YES];
+    [options setSynchronous:NO];
+    // Match the walker's rendered-first preference (see the equivalent note
+    // on `fallbackFetchVideoViaAVAsset`).
+    [options setVersion:PHImageRequestOptionsVersionCurrent];
+
+    __weak typeof(self) weakSelf = self;
+    [options setProgressHandler:^(double progress, NSError *progressError, BOOL *stop, NSDictionary *info) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { return; }
+        if (progressError) { return; }
+        if (progress != 1) {
+            [strongSelf notifyProgress:progressHandler progress:progress state:PMProgressStateLoading];
         }
     }];
+
+    void (^dataHandler)(NSData *_Nullable, NSDictionary *_Nullable) = ^(NSData *_Nullable imageData, NSDictionary *_Nullable info) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { return; }
+        // With deliveryMode=HighQualityFormat + synchronous=NO, PhotoKit is
+        // documented to deliver a single non-degraded callback, but historical
+        // reports (and the equivalent guard elsewhere in this file) show that
+        // a degraded interim result can slip through on some iOS versions.
+        // Ignore it and wait for the definitive callback — writing degraded
+        // bytes to disk would reproduce the very symptom of #1118.
+        if ([info[PHImageResultIsDegradedKey] boolValue]) {
+            [[PMLogUtils sharedInstance] info:[NSString stringWithFormat:
+                @"[#1118] PHImageManager degraded intermediate dropped, data=%lu",
+                (unsigned long)imageData.length]];
+            return;
+        }
+        if ([info[PHImageCancelledKey] boolValue]) {
+            [[PMLogUtils sharedInstance] info:@"[#1118] PHImageManager cancelled"];
+            block(nil, [NSError errorWithDomain:@"PMPhotoManager" code:-2 userInfo:@{
+                NSLocalizedDescriptionKey: @"PHImageManager request was cancelled."
+            }]);
+            return;
+        }
+        NSObject *error = info[PHImageErrorKey];
+        if (error) {
+            [[PMLogUtils sharedInstance] info:[NSString stringWithFormat:
+                @"[#1118] PHImageManager error: %@", error]];
+            block(nil, error);
+            return;
+        }
+        if (!imageData) {
+            block(nil, [NSError errorWithDomain:@"PMPhotoManager" code:-1 userInfo:@{
+                NSLocalizedDescriptionKey: @"PHImageManager returned no image data."
+            }]);
+            return;
+        }
+        // Move disk I/O off the main thread — PhotoKit invokes the
+        // resultHandler on the queue we dispatched from (main), and large
+        // originals (multi-MB HEIC/JPEG) can otherwise stall UI for tens of
+        // milliseconds while writing. Matches the pattern used by
+        // `fetchFullSizeImageFile:` below.
+        NSUInteger dataLength = imageData.length;
+        dispatch_async(strongSelf->_imageFileProcessingQueue, ^{
+            __strong typeof(weakSelf) innerSelf = weakSelf;
+            if (!innerSelf) { return; }
+            NSError *writeError;
+            [imageData writeToFile:path options:NSDataWritingAtomic error:&writeError];
+            if (writeError) {
+                block(nil, writeError);
+                return;
+            }
+            [[PMLogUtils sharedInstance] info:[NSString stringWithFormat:
+                @"[#1118] PHImageManager delivered %lu bytes → %@",
+                (unsigned long)dataLength, path]];
+            [innerSelf notifySuccess:progressHandler];
+            block(path, nil);
+        });
+    };
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { return; }
+        if (@available(iOS 13.0, macOS 10.15, *)) {
+            [strongSelf.cachingManager requestImageDataAndOrientationForAsset:asset
+                                                                     options:options
+                                                               resultHandler:^(NSData *_Nullable imageData,
+                                                                               NSString *_Nullable dataUTI,
+                                                                               CGImagePropertyOrientation orientation,
+                                                                               NSDictionary *_Nullable info) {
+                dataHandler(imageData, info);
+            }];
+        } else {
+#if TARGET_OS_IOS
+            [strongSelf.cachingManager requestImageDataForAsset:asset
+                                                        options:options
+                                                  resultHandler:^(NSData *_Nullable imageData,
+                                                                  NSString *_Nullable dataUTI,
+                                                                  UIImageOrientation orientation,
+                                                                  NSDictionary *_Nullable info) {
+                dataHandler(imageData, info);
+            }];
+#else
+            dataHandler(nil, @{PHImageErrorKey: [NSError errorWithDomain:@"PMPhotoManager" code:-1 userInfo:@{
+                NSLocalizedDescriptionKey: @"requestImageDataForAsset unavailable on this platform version."
+            }]});
+#endif
+        }
+    });
 }
 
 - (void)fetchFullSizeImageFile:(PHAsset *)asset
                  resultHandler:(PMResultHandler *)handler
                progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler {
     PHImageRequestOptions *options = [PHImageRequestOptions new];
-    [options setDeliveryMode:PHImageRequestOptionsDeliveryModeOpportunistic];
+    [options setDeliveryMode:PHImageRequestOptionsDeliveryModeHighQualityFormat];
     [options setNetworkAccessAllowed:YES];
     [options setResizeMode:PHImageRequestOptionsResizeModeNone];
-    [options setSynchronous:YES];
+    [options setSynchronous:NO];
     [options setVersion:PHImageRequestOptionsVersionCurrent];
     
     __block double lastProgress = 0.0;
@@ -1171,23 +1869,48 @@
                 [innerStrongSelf removeRequstIdWithCancelToken:[handler getCancelToken]];
                 return;
             }
-            
-            BOOL downloadFinished = [PMManager isDownloadFinish:info];
-            if (!downloadFinished) {
+
+            if ([info[PHImageCancelledKey] boolValue]) {
+                [innerStrongSelf handleCancelRequest:handler progressHandler:progressHandler];
                 [innerStrongSelf removeRequstIdWithCancelToken:[handler getCancelToken]];
                 return;
             }
-            
-            NSData *data = [PMImageUtil convertToData:image formatType:PMThumbFormatTypeJPEG quality:1.0];
-            if (data) {
-                NSString *path = [innerStrongSelf writeFullFileWithAssetId:asset imageData: data];
-                [handler reply:path];
-                [innerStrongSelf notifySuccess:progressHandler];
-            } else {
-                [handler replyError:[NSString stringWithFormat:@"Failed to convert %@ to a JPEG file.", asset.localIdentifier]];
-                [innerStrongSelf notifyProgress:progressHandler progress:lastProgress state:PMProgressStateFailed];
+
+            if ([info[PHImageResultIsDegradedKey] boolValue]) {
+                return;
             }
-            [innerStrongSelf removeRequstIdWithCancelToken:[handler getCancelToken]];
+
+            NSString *cancelToken = [handler getCancelToken];
+            dispatch_async(innerStrongSelf->_imageFileProcessingQueue, ^{
+                // Drop the result if the request was cancelled while we were waiting.
+                if (![innerStrongSelf isRequestActiveWithCancelToken:cancelToken]) {
+                    [innerStrongSelf handleCancelRequestIfNeeded:handler progressHandler:progressHandler];
+                    return;
+                }
+                NSData *data = [PMImageUtil convertToData:image formatType:PMThumbFormatTypeJPEG quality:1.0];
+                if (data) {
+                    NSString *path = [innerStrongSelf writeFullFileWithAssetId:asset imageData:data];
+                    if (![innerStrongSelf consumeRequestWithCancelToken:cancelToken]) {
+                        [innerStrongSelf handleCancelRequestIfNeeded:handler progressHandler:progressHandler];
+                        return;
+                    }
+                    if (!path) {
+                        [handler replyError:[NSString stringWithFormat:
+                            @"Failed to write full-size image cache for %@.", asset.localIdentifier]];
+                        [innerStrongSelf notifyProgress:progressHandler progress:lastProgress state:PMProgressStateFailed];
+                        return;
+                    }
+                    [handler reply:path];
+                    [innerStrongSelf notifySuccess:progressHandler];
+                } else {
+                    if (![innerStrongSelf consumeRequestWithCancelToken:cancelToken]) {
+                        [innerStrongSelf handleCancelRequestIfNeeded:handler progressHandler:progressHandler];
+                        return;
+                    }
+                    [handler replyError:[NSString stringWithFormat:@"Failed to convert %@ to a JPEG file.", asset.localIdentifier]];
+                    [innerStrongSelf notifyProgress:progressHandler progress:lastProgress state:PMProgressStateFailed];
+                }
+            });
         }];
 
         [strongSelf addRequstId:[handler getCancelToken] requestId:requestId];
@@ -1195,10 +1918,7 @@
 }
 
 + (BOOL)isDownloadFinish:(NSDictionary *)info {
-    BOOL finished;
-    finished = ![info[PHImageCancelledKey] boolValue]; // Not cancelled.
-    finished = ![info[PHImageResultIsDegradedKey] boolValue]; // Not thumbnail.
-    return finished;
+    return ![info[PHImageCancelledKey] boolValue] && ![info[PHImageResultIsDegradedKey] boolValue];
 }
 
 - (PMAssetPathEntity *)fetchPathProperties:(NSString *)id type:(int)type filterOption:(NSObject <PMBaseFilter> *)filterOption {
@@ -1271,11 +1991,18 @@
 #pragma clang diagnostic pop
 
 - (void)deleteWithIds:(NSArray<NSString *> *)ids changedBlock:(ChangeIds)block {
+    PHFetchOptions *options = [PHFetchOptions new];
+    options.fetchLimit = ids.count;
+    PHFetchResult<PHAsset *> *result = [self fetchAssetsWithLocalIdentifiersSafely:ids
+                                                                           options:options
+                                                                         operation:@"deleteWithIds"];
+    if (!result) {
+        block(@[]);
+        return;
+    }
+
     [[PHPhotoLibrary sharedPhotoLibrary]
      performChanges:^{
-        PHFetchOptions *options = [PHFetchOptions new];
-        options.fetchLimit = ids.count;
-        PHFetchResult<PHAsset *> *result = [PHAsset fetchAssetsWithLocalIdentifiers:ids options:options];
         [PHAssetChangeRequest deleteAssets:result];
     }
      completionHandler:^(BOOL success, NSError *error) {
@@ -1295,6 +2022,12 @@
      creationDate:(NSNumber *)creationDate
             block:(AssetBlockResult)block {
     [PMLogUtils.sharedInstance info:[NSString stringWithFormat:@"Saving image with data, length: %lu, filename: %@, desc: %@", (unsigned long)data.length, filename, desc]];
+    // Location-tagged saving requires the photo_manager_location plugin, so that
+    // apps that don't use it don't link CoreLocation (issue #1428).
+    if (![latitude isNilOrNull] && ![longitude isNilOrNull]) {
+        block(nil, @"Saving assets with location coordinates requires the photo_manager_location plugin (CoreLocation link). See: https://github.com/fluttercandies/flutter_photo_manager_plugins");
+        return;
+    }
 
     __block NSString *assetId = nil;
     __weak typeof(self) weakSelf = self;
@@ -1305,11 +2038,6 @@
         [options setOriginalFilename:filename];
         [request addResourceWithType:PHAssetResourceTypePhoto data:data options:options];
         
-        // Set location if provided
-        if (![latitude isNilOrNull] && ![longitude isNilOrNull]) {
-            CLLocation *location = [[CLLocation alloc] initWithLatitude:[latitude doubleValue] longitude:[longitude doubleValue]];
-            [request setLocation:location];
-        }
         
         // Set creation date if provided
         if (![creationDate isNilOrNull]) {
@@ -1348,6 +2076,12 @@
     }
 
     [PMLogUtils.sharedInstance info:[NSString stringWithFormat:@"Saving image with path: %@ filename: %@, desc: %@", path, filename, desc]];
+    // Location-tagged saving requires the photo_manager_location plugin, so that
+    // apps that don't use it don't link CoreLocation (issue #1428).
+    if (![latitude isNilOrNull] && ![longitude isNilOrNull]) {
+        block(nil, @"Saving assets with location coordinates requires the photo_manager_location plugin (CoreLocation link). See: https://github.com/fluttercandies/flutter_photo_manager_plugins");
+        return;
+    }
     
     NSURL *fileURL = [NSURL fileURLWithPath:path];
     __block NSString *assetId = nil;
@@ -1361,11 +2095,6 @@
         }
         [request addResourceWithType:PHAssetResourceTypePhoto fileURL:fileURL options:options];
         
-        // Set location if provided
-        if (![latitude isNilOrNull] && ![longitude isNilOrNull]) {
-            CLLocation *location = [[CLLocation alloc] initWithLatitude:[latitude doubleValue] longitude:[longitude doubleValue]];
-            [request setLocation:location];
-        }
         
         // Set creation date if provided
         if (![creationDate isNilOrNull]) {
@@ -1404,6 +2133,12 @@
     }
 
     [PMLogUtils.sharedInstance info:[NSString stringWithFormat:@"Saving video with path: %@, filename: %@, desc %@", path, filename, desc]];
+    // Location-tagged saving requires the photo_manager_location plugin, so that
+    // apps that don't use it don't link CoreLocation (issue #1428).
+    if (![latitude isNilOrNull] && ![longitude isNilOrNull]) {
+        block(nil, @"Saving assets with location coordinates requires the photo_manager_location plugin (CoreLocation link). See: https://github.com/fluttercandies/flutter_photo_manager_plugins");
+        return;
+    }
 
     NSURL *fileURL = [NSURL fileURLWithPath:path];
     __block NSString *assetId = nil;
@@ -1417,11 +2152,6 @@
         }
         [request addResourceWithType:PHAssetResourceTypeVideo fileURL:fileURL options:options];
         
-        // Set location if provided
-        if (![latitude isNilOrNull] && ![longitude isNilOrNull]) {
-            CLLocation *location = [[CLLocation alloc] initWithLatitude:[latitude doubleValue] longitude:[longitude doubleValue]];
-            [request setLocation:location];
-        }
         
         // Set creation date if provided
         if (![creationDate isNilOrNull]) {
@@ -1446,40 +2176,361 @@
     }];
 }
 
+#pragma mark - Live Photo Metadata Helpers
+
+// Live Photos require the still image and paired video to share a
+// `com.apple.quicktime.content.identifier` UUID. When callers hand us plain
+// HEIC/JPEG + MOV/MP4 the Photos framework rejects the resource pair with
+// PHPhotosErrorDomain -1. These helpers inject the identifier into both files
+// (image via `kCGImagePropertyMakerAppleDictionary["17"]`, video via a
+// QuickTime metadata item + a still-image-time metadata track) before we
+// submit the creation request. Reference: https://github.com/LimitPoint/LivePhoto
+//
+// `sourceType` (out) receives the source image's UTI so the caller can set
+// `PHAssetResourceCreationOptions.uniformTypeIdentifier` accurately.
+- (NSURL *)addLivePhotoAssetIdentifier:(NSString *)assetIdentifier
+                                  desc:(NSString *)desc
+                          toImageAtURL:(NSURL *)imageURL
+                             outputURL:(NSURL *)outputURL
+                            sourceUTI:(NSString **)sourceUTIOut {
+    CGImageSourceRef imageSource = CGImageSourceCreateWithURL((__bridge CFURLRef)imageURL, nil);
+    if (!imageSource) {
+        [PMLogUtils.sharedInstance info:@"[LivePhoto][Meta] Failed to create image source"];
+        return nil;
+    }
+    CFStringRef sourceType = CGImageSourceGetType(imageSource);
+    if (!sourceType) {
+        CFRelease(imageSource);
+        [PMLogUtils.sharedInstance info:@"[LivePhoto][Meta] Failed to determine source image type"];
+        return nil;
+    }
+    if (sourceUTIOut) {
+        // Copy the string — CGImageSourceGetType returns a CFStringRef whose
+        // lifetime is tied to the source, which we release below.
+        *sourceUTIOut = [NSString stringWithString:(__bridge NSString *)sourceType];
+    }
+    CGImageDestinationRef imageDestination = CGImageDestinationCreateWithURL(
+        (__bridge CFURLRef)outputURL, sourceType, 1, nil);
+    if (!imageDestination) {
+        CFRelease(imageSource);
+        [PMLogUtils.sharedInstance info:@"[LivePhoto][Meta] Failed to create image destination"];
+        return nil;
+    }
+    NSDictionary *srcProps = (__bridge_transfer NSDictionary *)
+        CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil);
+    NSMutableDictionary *props = srcProps ? [srcProps mutableCopy]
+                                          : [NSMutableDictionary dictionary];
+    props[(__bridge NSString *)kCGImagePropertyMakerAppleDictionary] =
+        @{ @"17" : assetIdentifier };
+    if (![desc isNilOrNull] && desc.length > 0) {
+        NSString *tiffKey = (__bridge NSString *)kCGImagePropertyTIFFDictionary;
+        NSString *tiffDescKey = (__bridge NSString *)kCGImagePropertyTIFFImageDescription;
+        NSMutableDictionary *tiff = props[tiffKey] ? [props[tiffKey] mutableCopy]
+                                                   : [NSMutableDictionary dictionary];
+        tiff[tiffDescKey] = desc;
+        props[tiffKey] = tiff;
+    }
+    // Streams encoded bytes through — no CG decode/re-encode.
+    CGImageDestinationAddImageFromSource(imageDestination, imageSource, 0,
+                                         (__bridge CFDictionaryRef)props);
+    BOOL ok = CGImageDestinationFinalize(imageDestination);
+    CFRelease(imageSource);
+    CFRelease(imageDestination);
+    if (!ok) {
+        [PMLogUtils.sharedInstance info:@"[LivePhoto][Meta] CGImageDestinationFinalize failed"];
+        return nil;
+    }
+    return outputURL;
+}
+
+- (void)addLivePhotoAssetIdentifier:(NSString *)assetIdentifier
+                       toVideoAtURL:(NSURL *)videoURL
+                          outputURL:(NSURL *)outputURL
+                         completion:(void (^)(NSURL *resultURL, NSError *error))completion {
+    AVURLAsset *videoAsset = [AVURLAsset URLAssetWithURL:videoURL options:nil];
+    NSArray<AVAssetTrack *> *videoTracks = [videoAsset tracksWithMediaType:AVMediaTypeVideo];
+    if (videoTracks.count == 0) {
+        completion(nil, [NSError errorWithDomain:@"PMManager" code:-1
+                                       userInfo:@{NSLocalizedDescriptionKey: @"No video track found in source file"}]);
+        return;
+    }
+    AVAssetTrack *videoTrack = videoTracks.firstObject;
+
+    NSError *error = nil;
+    AVAssetWriter *assetWriter = [AVAssetWriter assetWriterWithURL:outputURL
+                                                         fileType:AVFileTypeQuickTimeMovie
+                                                            error:&error];
+    if (error || !assetWriter) {
+        completion(nil, error);
+        return;
+    }
+
+    AVAssetReader *videoReader = [[AVAssetReader alloc] initWithAsset:videoAsset error:&error];
+    if (error || !videoReader) {
+        completion(nil, error);
+        return;
+    }
+    AVAssetReaderTrackOutput *videoReaderOutput =
+        [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:videoTrack
+                                                  outputSettings:nil];
+    [videoReader addOutput:videoReaderOutput];
+
+    CMFormatDescriptionRef videoFmt =
+        (__bridge CMFormatDescriptionRef)videoTrack.formatDescriptions.firstObject;
+    AVAssetWriterInput *videoWriterInput =
+        [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+                                          outputSettings:nil
+                                        sourceFormatHint:videoFmt];
+    videoWriterInput.transform = videoTrack.preferredTransform;
+    videoWriterInput.expectsMediaDataInRealTime = NO;
+    [assetWriter addInput:videoWriterInput];
+
+    AVAssetReader *audioReader = nil;
+    AVAssetReaderTrackOutput *audioReaderOutput = nil;
+    AVAssetWriterInput *audioWriterInput = nil;
+    NSArray<AVAssetTrack *> *audioTracks = [videoAsset tracksWithMediaType:AVMediaTypeAudio];
+    if (audioTracks.count > 0) {
+        AVAssetTrack *audioTrack = audioTracks.firstObject;
+        audioReader = [[AVAssetReader alloc] initWithAsset:videoAsset error:&error];
+        if (!error && audioReader) {
+            audioReaderOutput =
+                [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:audioTrack
+                                                         outputSettings:nil];
+            [audioReader addOutput:audioReaderOutput];
+            audioWriterInput =
+                [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
+                                                  outputSettings:nil];
+            audioWriterInput.expectsMediaDataInRealTime = NO;
+            [assetWriter addInput:audioWriterInput];
+        }
+    }
+
+    AVMutableMetadataItem *identifierItem = [AVMutableMetadataItem metadataItem];
+    identifierItem.key = @"com.apple.quicktime.content.identifier";
+    identifierItem.keySpace = AVMetadataKeySpaceQuickTimeMetadata;
+    identifierItem.value = assetIdentifier;
+    identifierItem.dataType = @"com.apple.metadata.datatype.UTF-8";
+    assetWriter.metadata = @[identifierItem];
+
+    NSString *keyStillImageTime = @"com.apple.quicktime.still-image-time";
+    NSDictionary *spec = @{
+        (__bridge NSString *)kCMMetadataFormatDescriptionMetadataSpecificationKey_Identifier :
+            [NSString stringWithFormat:@"mdta/%@", keyStillImageTime],
+        (__bridge NSString *)kCMMetadataFormatDescriptionMetadataSpecificationKey_DataType :
+            @"com.apple.metadata.datatype.int8"
+    };
+    CMFormatDescriptionRef metaFmtDesc = NULL;
+    CMMetadataFormatDescriptionCreateWithMetadataSpecifications(
+        kCFAllocatorDefault, kCMMetadataFormatType_Boxed,
+        (__bridge CFArrayRef)@[spec], &metaFmtDesc);
+    AVAssetWriterInput *metadataWriterInput =
+        [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeMetadata
+                                          outputSettings:nil
+                                        sourceFormatHint:metaFmtDesc];
+    AVAssetWriterInputMetadataAdaptor *metadataAdaptor =
+        [AVAssetWriterInputMetadataAdaptor
+            assetWriterInputMetadataAdaptorWithAssetWriterInput:metadataWriterInput];
+    [assetWriter addInput:metadataWriterInput];
+    if (metaFmtDesc) {
+        CFRelease(metaFmtDesc);
+    }
+
+    [assetWriter startWriting];
+    [assetWriter startSessionAtSourceTime:kCMTimeZero];
+
+    AVMutableMetadataItem *stillItem = [AVMutableMetadataItem metadataItem];
+    stillItem.key = keyStillImageTime;
+    stillItem.keySpace = AVMetadataKeySpaceQuickTimeMetadata;
+    stillItem.value = @0;
+    stillItem.dataType = @"com.apple.metadata.datatype.int8";
+    CMTime duration = videoAsset.duration;
+    CMTime midPoint = CMTimeMake(duration.value / 2, duration.timescale);
+    Float64 fps = videoTrack.nominalFrameRate;
+    // Round up so fractional fps (time-lapse, slow-mo variants) doesn't
+    // truncate to zero and crash the CMTimeMake divide below.
+    int32_t fpsInt = fps >= 1.0 ? (int32_t)ceil(fps) : 30;
+    CMTime frameDur = CMTimeMake(duration.timescale / fpsInt, duration.timescale);
+    CMTimeRange stillRange = CMTimeRangeMake(midPoint, frameDur);
+    AVTimedMetadataGroup *metaGroup =
+        [[AVTimedMetadataGroup alloc] initWithItems:@[stillItem] timeRange:stillRange];
+    if (![metadataAdaptor appendTimedMetadataGroup:metaGroup]) {
+        [PMLogUtils.sharedInstance info:@"[LivePhoto][Meta] Failed to append still-image-time metadata group"];
+    }
+    [metadataWriterInput markAsFinished];
+
+    dispatch_group_t doneGroup = dispatch_group_create();
+    dispatch_queue_t videoQueue = dispatch_queue_create("com.fluttercandies.pm.livePhotoVideoQueue", NULL);
+    dispatch_queue_t audioQueue = dispatch_queue_create("com.fluttercandies.pm.livePhotoAudioQueue", NULL);
+
+    dispatch_group_enter(doneGroup);
+    if ([videoReader startReading]) {
+        [videoWriterInput requestMediaDataWhenReadyOnQueue:videoQueue usingBlock:^{
+            // Keep videoReader alive until the block finishes — the output
+            // holds only an unowned reference back to its reader, so if the
+            // outer function's strong ref goes out of scope before the block
+            // runs, copyNextSampleBuffer will throw
+            // "output not added to a reader".
+            (void)videoReader;
+            while (videoWriterInput.readyForMoreMediaData) {
+                CMSampleBufferRef buf = [videoReaderOutput copyNextSampleBuffer];
+                if (buf) {
+                    [videoWriterInput appendSampleBuffer:buf];
+                    CFRelease(buf);
+                } else {
+                    [videoWriterInput markAsFinished];
+                    dispatch_group_leave(doneGroup);
+                    return;
+                }
+            }
+        }];
+    } else {
+        [videoWriterInput markAsFinished];
+        dispatch_group_leave(doneGroup);
+    }
+
+    if (audioWriterInput && audioReader) {
+        dispatch_group_enter(doneGroup);
+        if ([audioReader startReading]) {
+            [audioWriterInput requestMediaDataWhenReadyOnQueue:audioQueue usingBlock:^{
+                (void)audioReader;
+                while (audioWriterInput.readyForMoreMediaData) {
+                    CMSampleBufferRef buf = [audioReaderOutput copyNextSampleBuffer];
+                    if (buf) {
+                        [audioWriterInput appendSampleBuffer:buf];
+                        CFRelease(buf);
+                    } else {
+                        [audioWriterInput markAsFinished];
+                        dispatch_group_leave(doneGroup);
+                        return;
+                    }
+                }
+            }];
+        } else {
+            [audioWriterInput markAsFinished];
+            dispatch_group_leave(doneGroup);
+        }
+    }
+
+    dispatch_group_notify(doneGroup, dispatch_get_main_queue(), ^{
+        [assetWriter finishWritingWithCompletionHandler:^{
+            if (assetWriter.status == AVAssetWriterStatusCompleted) {
+                completion(outputURL, nil);
+            } else {
+                completion(nil, assetWriter.error);
+            }
+        }];
+    });
+}
+
 - (void)saveLivePhoto:(NSString *)imagePath
             videoPath:(NSString *)videoPath
                 title:(NSString *)title
                  desc:(NSString *)desc
                 block:(AssetBlockResult)block {
     [PMLogUtils.sharedInstance info:[NSString stringWithFormat:@"Saving Live Photo with imagePath: %@, videoPath: %@, filename: %@, desc: %@", imagePath, videoPath, title, desc]];
-    NSURL *imageURL = [NSURL fileURLWithPath:imagePath];
-    NSURL *videoURL = [NSURL fileURLWithPath:videoPath];
 
-    __block NSString *assetId = nil;
-    __weak typeof(self) weakSelf = self;
-    [[PHPhotoLibrary sharedPhotoLibrary]
-     performChanges:^{
-        PHAssetCreationRequest *request = [PHAssetCreationRequest creationRequestForAsset];
-        PHAssetResourceCreationOptions *imageOptions = [PHAssetResourceCreationOptions new];
-        [imageOptions setOriginalFilename:title];
-        [request addResourceWithType:PHAssetResourceTypePhoto fileURL:imageURL options:imageOptions];
-        PHAssetResourceCreationOptions *videoOptions = [PHAssetResourceCreationOptions new];
-        [videoOptions setOriginalFilename:title];
-        [request addResourceWithType:PHAssetResourceTypePairedVideo fileURL:videoURL options:videoOptions];
-        assetId = request.placeholderForCreatedAsset.localIdentifier;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:imagePath]) {
+        block(nil, [NSError errorWithDomain:@"PMManager" code:-1 userInfo:@{
+            NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Image file does not exist at path: %@", imagePath]
+        }]);
+        return;
     }
-     completionHandler:^(BOOL success, NSError *error) {
+    if (![fm fileExistsAtPath:videoPath]) {
+        block(nil, [NSError errorWithDomain:@"PMManager" code:-1 userInfo:@{
+            NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Video file does not exist at path: %@", videoPath]
+        }]);
+        return;
+    }
+
+    NSString *assetIdentifier = [[NSUUID UUID] UUIDString];
+    NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"pm_livephoto"];
+    [fm createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSString *imageExt = imagePath.pathExtension.length > 0 ? imagePath.pathExtension : @"jpg";
+    // Paired Live Photo video is always QuickTime .mov — Photos rejects
+    // other containers even if the source was MP4/HEVC.
+    NSString *videoExt = @"mov";
+    NSURL *srcImageURL = [NSURL fileURLWithPath:imagePath];
+    NSURL *srcVideoURL = [NSURL fileURLWithPath:videoPath];
+    NSURL *tmpImageURL = [NSURL fileURLWithPath:
+        [[tmpDir stringByAppendingPathComponent:assetIdentifier] stringByAppendingPathExtension:imageExt]];
+    NSURL *tmpVideoURL = [NSURL fileURLWithPath:
+        [[tmpDir stringByAppendingPathComponent:assetIdentifier] stringByAppendingPathExtension:videoExt]];
+    [fm removeItemAtURL:tmpImageURL error:nil];
+    [fm removeItemAtURL:tmpVideoURL error:nil];
+
+    NSString *imageUTI = nil;
+    NSURL *enrichedImageURL = [self addLivePhotoAssetIdentifier:assetIdentifier
+                                                           desc:desc
+                                                  toImageAtURL:srcImageURL
+                                                     outputURL:tmpImageURL
+                                                     sourceUTI:&imageUTI];
+    if (!enrichedImageURL) {
+        block(nil, [NSError errorWithDomain:@"PMManager" code:-1 userInfo:@{
+            NSLocalizedDescriptionKey: @"Failed to write Live Photo metadata to image file"
+        }]);
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [self addLivePhotoAssetIdentifier:assetIdentifier
+                         toVideoAtURL:srcVideoURL
+                            outputURL:tmpVideoURL
+                           completion:^(NSURL *enrichedVideoURL, NSError *videoError) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) {
+        if (!strongSelf) { return; }
+        if (!enrichedVideoURL) {
+            [fm removeItemAtURL:tmpImageURL error:nil];
+            // AVAssetWriter may have written a partial file before failing.
+            [fm removeItemAtURL:tmpVideoURL error:nil];
+            block(nil, videoError ?: [NSError errorWithDomain:@"PMManager" code:-1 userInfo:@{
+                NSLocalizedDescriptionKey: @"Failed to write Live Photo metadata to video file"
+            }]);
             return;
         }
-        if (success) {
-            [PMLogUtils.sharedInstance info: [NSString stringWithFormat:@"Created Live Photo asset = %@", assetId]];
-            block([strongSelf getAssetEntity:assetId], nil);
-        } else {
-            [PMLogUtils.sharedInstance info: [NSString stringWithFormat:@"Create Live Photo asset failed = %@, %@", assetId, error]];
-            block(nil, error);
+
+        PHAssetResourceCreationOptions *imageOptions = [PHAssetResourceCreationOptions new];
+        PHAssetResourceCreationOptions *videoOptions = [PHAssetResourceCreationOptions new];
+        if (imageUTI.length > 0) {
+            imageOptions.uniformTypeIdentifier = imageUTI;
         }
+        videoOptions.uniformTypeIdentifier = AVFileTypeQuickTimeMovie;
+        if (![title isNilOrNull] && title.length > 0) {
+            NSString *baseTitle = title.stringByDeletingPathExtension;
+            [imageOptions setOriginalFilename:[baseTitle stringByAppendingPathExtension:imageExt]];
+            [videoOptions setOriginalFilename:[baseTitle stringByAppendingPathExtension:videoExt]];
+        }
+
+        __block NSString *assetId = nil;
+        [[PHPhotoLibrary sharedPhotoLibrary]
+         performChanges:^{
+            PHAssetCreationRequest *request = [PHAssetCreationRequest creationRequestForAsset];
+            [request addResourceWithType:PHAssetResourceTypePhoto fileURL:enrichedImageURL options:imageOptions];
+            [request addResourceWithType:PHAssetResourceTypePairedVideo fileURL:enrichedVideoURL options:videoOptions];
+            assetId = request.placeholderForCreatedAsset.localIdentifier;
+        }
+         completionHandler:^(BOOL success, NSError *saveError) {
+            [fm removeItemAtURL:tmpImageURL error:nil];
+            [fm removeItemAtURL:tmpVideoURL error:nil];
+            if (success) {
+                [PMLogUtils.sharedInstance info:[NSString stringWithFormat:@"Created Live Photo asset = %@", assetId]];
+                // Warn (don't fail) if Photos accepted the pair but didn't
+                // classify it as a Live Photo — indicates the metadata was
+                // ignored and the pair was flattened to a still + video.
+                PHFetchResult *r = [PHAsset fetchAssetsWithLocalIdentifiers:@[assetId] options:nil];
+                PHAsset *created = r.firstObject;
+                if (created && (created.mediaSubtypes & PHAssetMediaSubtypePhotoLive) == 0) {
+                    [PMLogUtils.sharedInstance info:[NSString stringWithFormat:
+                        @"[LivePhoto] WARNING: saved asset %@ was NOT recognized as Live Photo (mediaSubtypes=%lu)",
+                        assetId, (unsigned long)created.mediaSubtypes]];
+                }
+                block([strongSelf getAssetEntity:assetId], nil);
+            } else {
+                [PMLogUtils.sharedInstance info:[NSString stringWithFormat:@"Create Live Photo asset failed = %@, %@", assetId, saveError]];
+                block(nil, saveError);
+            }
+        }];
     }];
 }
 
@@ -1511,7 +2562,7 @@
                 return;
             }
             NSTimeInterval time = CMTimeGetSeconds(context.duration);
-            [handler reply:@((long) time)];
+            [handler reply:@([PMConvertUtils roundDurationSeconds:time])];
         }];
         return;
     }
@@ -1525,7 +2576,9 @@
                                subtype:(int)subtype
                               isOrigin:(BOOL)isOrigin
                               fileType:(AVFileType)fileType {
-    PHFetchResult *fetchResult = [PHAsset fetchAssetsWithLocalIdentifiers:@[assetId] options:[self singleFetchOptions]];
+    PHFetchResult *fetchResult = [self fetchAssetsWithLocalIdentifiersSafely:@[assetId]
+                                                                     options:[self singleFetchOptions]
+                                                                   operation:@"getTitleAsyncWithAssetId"];
     PHAsset *asset = [self getFirstObjFromFetchResult:fetchResult];
     if (asset) {
         return [asset filenameWithOptions:subtype isOrigin:isOrigin fileType:fileType];
@@ -1533,8 +2586,33 @@
     return @"";
 }
 
+- (NSUInteger)getFileSizeWithAssetId:(NSString *)assetId {
+    PHFetchResult *fetchResult = [self fetchAssetsWithLocalIdentifiersSafely:@[assetId]
+                                                                     options:[self singleFetchOptions]
+                                                                   operation:@"getFileSizeWithAssetId"];
+    PHAsset *asset = [self getFirstObjFromFetchResult:fetchResult];
+    if (!asset) {
+        return 0;
+    }
+    PHAssetResource *resource = [asset getCurrentResource];
+    if (!resource) {
+        return 0;
+    }
+    @try {
+        NSNumber *fileSize = [resource valueForKey:@"fileSize"];
+        if (![fileSize isKindOfClass:NSNumber.class]) {
+            return 0;
+        }
+        return fileSize.unsignedIntegerValue;
+    } @catch (NSException *exception) {
+        return 0;
+    }
+}
+
 - (NSString *)getMimeTypeAsyncWithAssetId:(NSString *)assetId {
-    PHFetchResult *fetchResult = [PHAsset fetchAssetsWithLocalIdentifiers:@[assetId] options:[self singleFetchOptions]];
+    PHFetchResult *fetchResult = [self fetchAssetsWithLocalIdentifiersSafely:@[assetId]
+                                                                     options:[self singleFetchOptions]
+                                                                   operation:@"getMimeTypeAsyncWithAssetId"];
     PHAsset *asset = [self getFirstObjFromFetchResult:fetchResult];
     if (asset) {
         return [asset mimeType];
@@ -1545,7 +2623,15 @@
 - (void)getMediaUrl:(NSString *)assetId
       resultHandler:(PMResultHandler *)handler
     progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler {
-    PHAsset *asset = [PHAsset fetchAssetsWithLocalIdentifiers:@[assetId] options:[self singleFetchOptions]].firstObject;
+    PHFetchResult<PHAsset *> *fetchResult = [self fetchAssetsWithLocalIdentifiersSafely:@[assetId]
+                                                                                 options:[self singleFetchOptions]
+                                                                               operation:@"getMediaUrl"];
+    PHAsset *asset = fetchResult.firstObject;
+    if (!asset) {
+        [handler replyError:[NSString stringWithFormat:@"Asset %@ is not found", assetId]];
+        [self notifyProgress:progressHandler progress:0 state:PMProgressStateFailed];
+        return;
+    }
     
     if (@available(iOS 9.1, *)) {
         if ((asset.mediaSubtypes & PHAssetMediaSubtypePhotoLive) == PHAssetMediaSubtypePhotoLive) {
@@ -1612,14 +2698,177 @@
     return [self convertPHCollectionToPMAssetPathArray:phCollectionArray option:options];
 }
 
+- (NSArray<PMAssetPathEntity *> *)getParentPathWithId:(NSString *)id type:(int)type albumType:(int)albumType option:(NSObject<PMBaseFilter> *)option {
+    PHFetchOptions *options = [self getAssetOptions:type filterOption:option];
+
+    // The root and system albums (e.g. Recent, All Photos) have no parent.
+    if ([PMFolderUtils isRecentCollection:id]) {
+        return @[];
+    }
+
+    // Both albums (PHAssetCollection) and folders (PHCollectionList) can be
+    // contained by a parent folder, so resolve the input accordingly.
+    PHCollection *collection;
+    if (albumType == PM_TYPE_ALBUM) {
+        PHFetchResult<PHAssetCollection *> *result =
+            [PHAssetCollection fetchAssetCollectionsWithLocalIdentifiers:@[id] options:nil];
+        collection = result.firstObject;
+    } else {
+        PHFetchResult<PHCollectionList *> *result =
+            [PHCollectionList fetchCollectionListsWithLocalIdentifiers:@[id] options:nil];
+        collection = result.firstObject;
+    }
+    if (!collection) {
+        return @[];
+    }
+
+    PHFetchResult<PHCollectionList *> *parents =
+        [PHCollectionList fetchCollectionListsContainingCollection:collection options:nil];
+    NSMutableArray<PHCollection *> *parentArray = [NSMutableArray new];
+    for (PHCollectionList *parent in parents) {
+        [parentArray addObject:parent];
+    }
+    return [self convertPHCollectionToPMAssetPathArray:parentArray option:options];
+}
+
+- (NSDictionary<NSString *, id> *)getCloudIdentifiersWithIds:(NSArray<NSString *> *)ids {
+    NSMutableDictionary<NSString *, id> *result = [NSMutableDictionary dictionary];
+    if (@available(iOS 15.0, macOS 12.0, *)) {
+        NSDictionary<NSString *, PHCloudIdentifierMapping *> *mappings =
+            [PHPhotoLibrary.sharedPhotoLibrary cloudIdentifierMappingsForLocalIdentifiers:ids];
+        for (NSString *localId in ids) {
+            PHCloudIdentifierMapping *mapping = mappings[localId];
+            NSString *value = nil;
+            if (mapping && mapping.error == nil) {
+                value = mapping.cloudIdentifier.stringValue;
+            }
+            // Keep the key so callers can tell "resolved to nothing" from
+            // "not requested"; NSNull is decoded as null on the Dart side.
+            result[localId] = value ?: (id) [NSNull null];
+        }
+    }
+    return result;
+}
+
+- (BOOL)hasAdjustmentsWithId:(NSString *)assetId {
+    PMAssetEntity *entity = [self getAssetEntity:assetId];
+    if (!entity || !entity.phAsset) {
+        return NO;
+    }
+    // Detect the adjustment-data resource. This is reliable across OS versions,
+    // unlike `PHAsset.hasAdjustments` which is only exposed on newer systems.
+    NSArray<PHAssetResource *> *resources =
+        [PHAssetResource assetResourcesForAsset:entity.phAsset];
+    for (PHAssetResource *resource in resources) {
+        if (resource.type == PHAssetResourceTypeAdjustmentData) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)getBaseAdjustmentFileWithId:(NSString *)assetId
+                           isOrigin:(BOOL)isOrigin
+                           fileType:(AVFileType)fileType
+                      resultHandler:(PMResultHandler *)handler
+                    progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler {
+    PMAssetEntity *entity = [self getAssetEntity:assetId];
+    if (!entity || !entity.phAsset) {
+        [handler replyError:[NSString stringWithFormat:@"Asset %@ file cannot be obtained.", assetId]];
+        return;
+    }
+    PHAsset *asset = entity.phAsset;
+    PHAssetResource *resource = [asset getOriginalResource];
+    if (!resource) {
+        [handler replyError:[NSString stringWithFormat:@"Asset %@ does not have a base resource.", assetId]];
+        return;
+    }
+    // `fetchVideoResourceToFile:` writes an arbitrary resource's bytes to disk
+    // (and only performs AV conversion when a fileType is supplied), so it works
+    // for images too.
+    [self notifyProgress:progressHandler progress:0 state:PMProgressStatePrepare];
+    [self fetchVideoResourceToFile:asset
+                          resource:resource
+                   progressHandler:progressHandler
+                        withScheme:NO
+                          isOrigin:isOrigin
+                          fileType:fileType
+                             block:^(NSString *path, NSObject *error) {
+        if (path) {
+            [handler reply:path];
+        } else {
+            [handler replyError:error];
+        }
+    }];
+}
+
+- (void)getAdjustmentDataWithId:(NSString *)assetId
+                  resultHandler:(PMResultHandler *)handler
+                progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler {
+    PMAssetEntity *entity = [self getAssetEntity:assetId];
+    if (!entity || !entity.phAsset) {
+        [handler replyError:[NSString stringWithFormat:@"Asset %@ file cannot be obtained.", assetId]];
+        return;
+    }
+    PHAssetResource *resource = [entity.phAsset getAdjustmentDataResource];
+    if (!resource) {
+        // The asset has no adjustment data; reply with null so the Dart side
+        // resolves to `null` rather than an error.
+        [self notifySuccess:progressHandler];
+        [handler reply:nil];
+        return;
+    }
+
+    PHAssetResourceRequestOptions *options = [PHAssetResourceRequestOptions new];
+    [options setNetworkAccessAllowed:YES];
+
+    __block double lastProgress = 0.0;
+    // `Prepare` is emitted once from the caller so multi-candidate walks don't
+    // bounce progress observers back to 0 between attempts.
+    __weak typeof(self) weakSelf = self;
+    [options setProgressHandler:^(double progress) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        lastProgress = progress;
+        if (progress != 1) {
+            [strongSelf notifyProgress:progressHandler progress:progress state:PMProgressStateLoading];
+        }
+    }];
+
+    // Adjustment data can be delivered across multiple callbacks, so accumulate.
+    NSMutableData *buffer = [NSMutableData data];
+    PHAssetResourceManager *resourceManager = PHAssetResourceManager.defaultManager;
+    [resourceManager requestDataForAssetResource:resource
+                                         options:options
+                             dataReceivedHandler:^(NSData *_Nonnull data) {
+        [buffer appendData:data];
+    }
+                               completionHandler:^(NSError *_Nullable error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        if (error) {
+            [strongSelf notifyProgress:progressHandler progress:lastProgress state:PMProgressStateFailed];
+            [handler replyError:error.localizedDescription];
+        } else {
+            id result = [strongSelf.converter convertData:buffer];
+            [handler reply:result];
+            [strongSelf notifySuccess:progressHandler];
+        }
+    }];
+}
+
 - (NSArray<PMAssetPathEntity *> *)convertPHCollectionToPMAssetPathArray:(NSArray<PHCollection *> *)phArray
                                                                  option:(PHFetchOptions *)option {
     NSMutableArray<PMAssetPathEntity *> *result = [NSMutableArray new];
-    
+
     for (PHCollection *collection in phArray) {
         [result addObject:[self convertPHCollectionToPMPath:collection option:option]];
     }
-    
+
     return result;
 }
 
@@ -1671,7 +2920,13 @@
         return;
     }
     
-    __block PHFetchResult<PHAsset *> *asset = [PHAsset fetchAssetsWithLocalIdentifiers:@[id] options:[self singleFetchOptions]];
+    __block PHFetchResult<PHAsset *> *asset = [self fetchAssetsWithLocalIdentifiersSafely:@[id]
+                                                                                   options:[self singleFetchOptions]
+                                                                                 operation:@"copyAssetWithId"];
+    if (!asset || asset.count == 0) {
+        block(nil, [NSString stringWithFormat:@"Asset [%@] not found.", id]);
+        return;
+    }
     NSError *error;
     [PHPhotoLibrary.sharedPhotoLibrary performChangesAndWait:^{
         PHAssetCollectionChangeRequest *request = [PHAssetCollectionChangeRequest changeRequestForAssetCollection:collection];
@@ -1801,7 +3056,13 @@
     
     PHFetchOptions *options = [PHFetchOptions new];
     options.fetchLimit = ids.count;
-    PHFetchResult<PHAsset *> *assetResult = [PHAsset fetchAssetsWithLocalIdentifiers:ids options:options];
+    PHFetchResult<PHAsset *> *assetResult = [self fetchAssetsWithLocalIdentifiersSafely:ids
+                                                                                options:options
+                                                                              operation:@"removeInAlbumWithAssetId"];
+    if (!assetResult) {
+        block(@"Failed to fetch assets to remove from album.");
+        return;
+    }
     NSError *error;
     [PHPhotoLibrary.sharedPhotoLibrary
      performChangesAndWait:^{
@@ -1871,7 +3132,9 @@
 }
 
 - (void)favoriteWithId:(NSString *)id favorite:(BOOL)favorite block:(void (^)(BOOL result, NSObject *error))block {
-    PHFetchResult *fetchResult = [PHAsset fetchAssetsWithLocalIdentifiers:@[id] options:[self singleFetchOptions]];
+    PHFetchResult *fetchResult = [self fetchAssetsWithLocalIdentifiersSafely:@[id]
+                                                                     options:[self singleFetchOptions]
+                                                                   operation:@"favoriteWithId"];
     PHAsset *asset = [self getFirstObjFromFetchResult:fetchResult];
     if (!asset) {
         block(NO, [NSString stringWithFormat:@"Asset %@ not found.", id]);
@@ -1890,6 +3153,38 @@
     } error:&error];
     if (!succeed) {
         block(NO, [NSString stringWithFormat:@"Favouring asset %@ failed: Request not succeed.", id]);
+        return;
+    }
+    if (error) {
+        block(NO, error);
+        return;
+    }
+    block(YES, nil);
+}
+
+- (void)updateCreationDateWithId:(NSString *)id timestamp:(NSNumber *)timestamp block:(void (^)(BOOL result, NSObject *error))block {
+    PHFetchResult *fetchResult = [PHAsset fetchAssetsWithLocalIdentifiers:@[id] options:[self singleFetchOptions]];
+    PHAsset *asset = [self getFirstObjFromFetchResult:fetchResult];
+    if (!asset) {
+        block(NO, [NSString stringWithFormat:@"Asset %@ not found.", id]);
+        return;
+    }
+    
+    if (![asset canPerformEditOperation:PHAssetEditOperationProperties]) {
+        block(NO, [NSString stringWithFormat:@"The asset %@ cannot perform edit operation.", id]);
+        return;
+    }
+    
+    NSTimeInterval timeInterval = [timestamp doubleValue];
+    NSDate *newDate = [NSDate dateWithTimeIntervalSince1970:timeInterval];
+    
+    NSError *error;
+    BOOL succeed = [PHPhotoLibrary.sharedPhotoLibrary performChangesAndWait:^{
+        PHAssetChangeRequest *request = [PHAssetChangeRequest changeRequestForAsset:asset];
+        request.creationDate = newDate;
+    } error:&error];
+    if (!succeed) {
+        block(NO, [NSString stringWithFormat:@"Updating creation date for asset %@ failed: Request not succeed.", id]);
         return;
     }
     if (error) {
@@ -1936,7 +3231,12 @@
 - (void)requestCacheAssetsThumb:(NSArray *)ids option:(PMThumbLoadOption *)option {
     PHFetchOptions *fetchOptions = [PHFetchOptions new];
     fetchOptions.fetchLimit = ids.count;
-    PHFetchResult<PHAsset *> *fetchResult = [PHAsset fetchAssetsWithLocalIdentifiers:ids options:fetchOptions];
+    PHFetchResult<PHAsset *> *fetchResult = [self fetchAssetsWithLocalIdentifiersSafely:ids
+                                                                                options:fetchOptions
+                                                                              operation:@"requestCacheAssetsThumb"];
+    if (!fetchResult) {
+        return;
+    }
     NSMutableArray *array = [NSMutableArray new];
     
     for (id asset in fetchResult) {
@@ -1971,39 +3271,75 @@
     [handler replyError:@"Request canceled"];
 }
 
+- (void)handleCancelRequestIfNeeded:(PMResultHandler *)handler
+                     progressHandler:(NSObject <PMProgressHandlerProtocol> *)progressHandler {
+    if ([handler isReplied]) {
+        return;
+    }
+    [self handleCancelRequest:handler progressHandler:progressHandler];
+}
+
 - (void) addRequstId:(NSString *)cancelToken
             requestId:(PHImageRequestID)requestId {
-    requestIdMap[cancelToken] = @(requestId);
+    dispatch_sync(_requestIdQueue, ^{
+        requestIdMap[cancelToken] = @(requestId);
+    });
 }
 
 // When the request is finished
 - (void) removeRequstIdWithCancelToken:(NSString *)cancelToken {
-    NSNumber *requestId = requestIdMap[cancelToken];
-    if (requestId) {
+    dispatch_sync(_requestIdQueue, ^{
         [requestIdMap removeObjectForKey:cancelToken];
-    }
+    });
+}
+
+- (BOOL) isRequestActiveWithCancelToken:(NSString *)cancelToken {
+    __block BOOL active = NO;
+    dispatch_sync(_requestIdQueue, ^{
+        active = requestIdMap[cancelToken] != nil;
+    });
+    return active;
+}
+
+- (BOOL) consumeRequestWithCancelToken:(NSString *)cancelToken {
+    __block BOOL active = NO;
+    dispatch_sync(_requestIdQueue, ^{
+        active = requestIdMap[cancelToken] != nil;
+        if (active) {
+            [requestIdMap removeObjectForKey:cancelToken];
+        }
+    });
+    return active;
 }
 
 - (void) cancelRequestWithCancelToken:(NSString *)cancelToken {
-    NSNumber *requestId = requestIdMap[cancelToken];
+    __block NSNumber *requestId = nil;
+    dispatch_sync(_requestIdQueue, ^{
+        requestId = requestIdMap[cancelToken];
+        if (requestId) {
+            [requestIdMap removeObjectForKey:cancelToken];
+        }
+    });
     if (requestId) {
         // PHImageManager methods must be called on the main thread to avoid crashes
         dispatch_async(dispatch_get_main_queue(), ^{
             [self.cachingManager cancelImageRequest:requestId.intValue];
         });
-        [requestIdMap removeObjectForKey:cancelToken];
     }
 }
 
 - (void) cancelAllRequest {
+    __block NSArray<NSNumber *> *requestIds = nil;
+    dispatch_sync(_requestIdQueue, ^{
+        requestIds = [requestIdMap allValues];
+        [requestIdMap removeAllObjects];
+    });
     // PHImageManager methods must be called on the main thread to avoid crashes
     dispatch_async(dispatch_get_main_queue(), ^{
-        for (NSString *key in requestIdMap) {
-            NSNumber *requestId = requestIdMap[key];
+        for (NSNumber *requestId in requestIds) {
             [self.cachingManager cancelImageRequest:requestId.intValue];
         }
     });
-    [requestIdMap removeAllObjects];
 }
 
 # pragma mark progress
